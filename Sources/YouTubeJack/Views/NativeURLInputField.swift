@@ -30,7 +30,12 @@ struct NativeURLInputField: NSViewRepresentable {
         field.setAccessibilityLabel(L10n.string("YouTube link"))
 
         if #available(macOS 26.0, *) {
+            // Xcode 26's AppKit headers don't expose NSTextField.borderShape.
+            #if compiler(>=6.4)
             field.borderShape = .capsule
+            #else
+            field.bezelStyle = .roundedBezel
+            #endif
             field.controlSize = .extraLarge
         } else {
             field.bezelStyle = .roundedBezel
