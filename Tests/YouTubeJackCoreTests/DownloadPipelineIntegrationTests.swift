@@ -92,21 +92,26 @@ private struct LocalMediaFixture {
         server = Process()
         server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         server.arguments = ["-u", "-c", """
-        import http.server,os,sys
+        import http.server,os,sys,socketserver
         os.chdir(sys.argv[1])
         class Handler(http.server.SimpleHTTPRequestHandler):
             def log_message(self,*args): pass
-        server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
-        with open(sys.argv[2]+'.tmp','w') as f: f.write(str(server.server_port))
+        server=socketserver.ThreadingTCPServer(('127.0.0.1',0),Handler)
+        with open(sys.argv[2]+'.tmp','w') as f: f.write(str(server.server_address[1]))
         os.replace(sys.argv[2]+'.tmp',sys.argv[2])
         server.serve_forever()
         """, root.path, portFile.path]
         server.standardOutput = FileHandle.nullDevice
         server.standardError = FileHandle.nullDevice
         try server.run()
-        let deadline = ContinuousClock.now + .seconds(5)
-        while FileManager.default.fileExists(atPath: portFile.path) == false, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        let port = try #require(UInt16(try String(contentsOf: portFile)), "The test server must publish a complete port number")
+        var initialized = false
+        defer { if !initialized, server.isRunning { server.terminate() } }
+        let deadline = ContinuousClock.now + .seconds(20)
+        while server.isRunning, !FileManager.default.fileExists(atPath: portFile.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let port = try #require((try? String(contentsOf: portFile)).flatMap { UInt16($0) },
+                                "The local media server did not publish a port before exit or timeout")
         for id in ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD"] {
             let audioOnly = id == "CCCCCCCCCCC"
             let ext = audioOnly ? "webm" : "mp4"
@@ -135,6 +140,7 @@ private struct LocalMediaFixture {
         try wrapper.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         try FileManager.default.createSymbolicLink(at: bin.appendingPathComponent("ffmpeg"), withDestinationURL: URL(fileURLWithPath: ffmpeg))
+        initialized = true
     }
 
     func clean() async {

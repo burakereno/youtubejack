@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 import YouTubeJackCore
 @testable import YouTubeJack
@@ -7,32 +8,35 @@ import YouTubeJackCore
 struct UpdateInstallationTests {
     @Test(.timeLimit(.minutes(1)))
     func realURLSessionDownloadRetainsTheResponseBeforeCallbackExit() async throws {
-        let fixture = try InstallationFixture()
-        defer { fixture.clean() }
-        let portFile = fixture.root.appendingPathComponent("http-port")
-        let server = Process()
-        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        server.arguments = ["-u", "-c", """
-        import http.server,os,sys
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header('Content-Length','3')
-                self.end_headers()
-                self.wfile.write(b'abc')
-            def log_message(self,*args): pass
-        server=http.server.HTTPServer(('127.0.0.1',0),Handler)
-        with open(sys.argv[1]+'.tmp','w') as f: f.write(str(server.server_port))
-        os.replace(sys.argv[1]+'.tmp',sys.argv[1])
-        server.serve_forever()
-        """, portFile.path]
-        server.standardOutput = FileHandle.nullDevice
-        server.standardError = FileHandle.nullDevice
-        try server.run()
-        defer { if server.isRunning { server.terminate(); server.waitUntilExit() } }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while FileManager.default.fileExists(atPath: portFile.path) == false, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        let port = try #require(UInt16(try String(contentsOf: portFile)), "The test server must publish a complete port number")
+        // Wait for the actual listener to be ready. No interpreter startup or port file.
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let server = try NWListener(using: parameters)
+        let queue = DispatchQueue(label: "YouTubeJackTests.updateHTTP")
+        let (ports, ready) = AsyncThrowingStream<UInt16, Error>.makeStream()
+        server.stateUpdateHandler = { [weak server] state in
+            switch state {
+            case .ready:
+                if let port = server?.port?.rawValue { ready.yield(port) }
+                ready.finish()
+            case .failed(let error), .waiting(let error):
+                ready.finish(throwing: error)
+            case .cancelled: ready.finish()
+            default: break
+            }
+        }
+        server.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, error in
+                guard data != nil, error == nil else { connection.cancel(); return }
+                let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".utf8)
+                connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        server.start(queue: queue)
+        defer { server.cancel() }
+        var iterator = ports.makeAsyncIterator()
+        let port = try #require(await iterator.next())
         let url = try #require(URL(string: "http://127.0.0.1:\(port)/fixture.dmg"))
         let artifact = try await UpdateArtifactDownloader.download(from: url, onProgress: { _ in })
         defer { UpdateArtifactDownloader.removeArtifact(at: artifact) }
