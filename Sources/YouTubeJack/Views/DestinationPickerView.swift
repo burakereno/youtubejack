@@ -8,6 +8,7 @@ struct DestinationPickerView: View {
         case bar
     }
 
+    @EnvironmentObject private var model: AppModel
     @AppStorage(AppPreferenceKeys.downloadDirectory) private var downloadDirectory = AppPreferenceDefaults.downloadDirectory
     var style: Style = .card
 
@@ -51,6 +52,7 @@ struct DestinationPickerView: View {
         panel.allowsMultipleSelection = false
         panel.directoryURL = URL(fileURLWithPath: downloadDirectory)
         if panel.runModal() == .OK, let url = panel.url {
+            guard url.path != downloadDirectory else { return }
             downloadDirectory = url.path
             if let bookmark = try? url.bookmarkData(
                 options: .withSecurityScope,
@@ -60,6 +62,14 @@ struct DestinationPickerView: View {
                 UserDefaults.standard.set(bookmark, forKey: AppPreferenceKeys.downloadDirectoryBookmark)
             } else {
                 UserDefaults.standard.removeObject(forKey: AppPreferenceKeys.downloadDirectoryBookmark)
+            }
+            if model.hasUnstartedJobs {
+                let alert = NSAlert()
+                alert.messageText = L10n.string("Use this folder for downloads that haven’t started yet?")
+                alert.informativeText = url.path
+                alert.addButton(withTitle: L10n.string("Keep current folders"))
+                alert.addButton(withTitle: L10n.string("Use new folder"))
+                if alert.runModal() == .alertSecondButtonReturn { model.redirectUnstartedJobs(to: url) }
             }
         }
     }

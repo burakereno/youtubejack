@@ -1,0 +1,46 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Check build scripts and prepare pinned tools
+        run: |
+          for script in script/*.sh scripts/*.sh; do bash -n "$script"; done
+          python3 -B -m unittest discover -s Tests/BuildPipelineTests -v
+          ./script/prepare_runtime_tools.sh
+      - name: Build with strict concurrency checks
+        run: |
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun swift build -c release --sdk "$sdk" \
+            -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors \
+            -Xswiftc -Xclang-linker -Xswiftc -isysroot \
+            -Xswiftc -Xclang-linker -Xswiftc "$sdk"
+      - name: Test without signing
+        env:
+          YOUTUBEJACK_TEST_YTDLP: ${{ github.workspace }}/Sources/YouTubeJack/Resources/bin/yt-dlp
+          YOUTUBEJACK_TEST_FFMPEG: ${{ github.workspace }}/Sources/YouTubeJack/Resources/bin/ffmpeg
+        run: |
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun swift test --sdk "$sdk" \
+            -Xswiftc -Xclang-linker -Xswiftc -isysroot \
+            -Xswiftc -Xclang-linker -Xswiftc "$sdk"

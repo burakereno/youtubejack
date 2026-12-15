@@ -83,6 +83,16 @@ enum UpdateSecurity {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    private static var failureURL: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("YouTubeJack/last-install-error.txt")
+    }
+
+    static func takeInstallationFailure() -> String? {
+        guard let reason = try? String(contentsOf: failureURL, encoding: .utf8) else { return nil }
+        try? FileManager.default.removeItem(at: failureURL)
+        return reason.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func launchInstaller(
         parentPID: Int32,
         dmgURL: URL,
@@ -118,6 +128,7 @@ enum UpdateSecurity {
             workDirectory.path,
             launchConfirmation.path,
             UUID().uuidString,
+            failureURL.path,
         ]
         try process.run()
     }
@@ -139,6 +150,7 @@ enum UpdateSecurity {
     WORK_DIR="$1"
     CONFIRMATION="$2"
     LAUNCH_TOKEN="$3"
+    FAILURE_FILE="$4"
 
     LOG="$WORK_DIR/install.log"
     MOUNT_POINT="$WORK_DIR/mount"
@@ -180,14 +192,17 @@ enum UpdateSecurity {
         cleanup_mount
         /bin/rm -rf "$STAGED_APP"
         restore_backup
-        if [ -d "$TARGET" ]; then
-            /usr/bin/open "$TARGET" 2>/dev/null || true
-        fi
     }
 
     fail() {
         echo "[install] error: $*"
         rollback
+        /bin/rm -f "$DMG"
+        /bin/mkdir -p "$(/usr/bin/dirname "$FAILURE_FILE")"
+        printf '%s\n' "$*" > "$FAILURE_FILE"
+        if [ -d "$TARGET" ]; then
+            /usr/bin/open "$TARGET" 2>/dev/null || true
+        fi
         exit 1
     }
 

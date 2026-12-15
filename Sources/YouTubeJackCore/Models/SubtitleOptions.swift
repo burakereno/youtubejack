@@ -14,7 +14,7 @@ public enum SubtitleFormat: String, CaseIterable, Codable, Identifiable, Sendabl
     public var title: String { rawValue.uppercased() }
 }
 
-public struct SubtitleOptions: Equatable, Codable, Sendable {
+public struct SubtitleOptions: Hashable, Codable, Sendable {
     public var isEnabled: Bool
     public var languageCodes: [String]
     public var includesAutomatic: Bool
@@ -33,6 +33,14 @@ public struct SubtitleOptions: Equatable, Codable, Sendable {
         self.includesAutomatic = includesAutomatic
         self.delivery = delivery
         self.format = format
+    }
+
+    public var effective: Self {
+        guard isEnabled else { return Self() }
+        var options = self
+        options.languageCodes = Array(Set(languageCodes)).sorted()
+        if delivery == .embedded { options.format = .srt }
+        return options
     }
 
     public var languageSelector: String {
@@ -95,7 +103,32 @@ public struct SubtitleLanguage: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SubtitleCatalog: Codable, Equatable, Sendable {
+    let manual: [String]
+    let automatic: [String]
+
+    public func matching(_ options: SubtitleOptions) -> Self? {
+        let tracks = select(options)
+        guard !tracks.isEmpty, tracks.count == options.languageCodes.count else { return nil }
+        return Self(manual: tracks.filter { !$0.isAutomatic }.map(\.trackCode),
+                    automatic: tracks.filter(\.isAutomatic).map(\.trackCode))
+    }
+
+    func select(_ options: SubtitleOptions) -> [(code: String, trackCode: String, isAutomatic: Bool)] {
+        return options.languageCodes.compactMap { code in
+            let publisher = manual.filter { SubtitleLanguage.canonicalCode(for: $0) == code }
+                .sorted { left, right in left == right ? false : left == code ? true : right == code ? false : left < right }.first
+            if let publisher { return (code, publisher, false) }
+            guard options.includesAutomatic else { return nil }
+            let generated = automatic.filter { SubtitleLanguage.canonicalCode(for: $0) == code }
+                .sorted { left, right in left.hasSuffix("-orig") != right.hasSuffix("-orig") ? left.hasSuffix("-orig") : left < right }.first
+            return generated.map { (code, $0, true) }
+        }
+    }
+}
+
 public struct SubtitleAvailability: Equatable, Sendable {
+    public internal(set) var catalog: SubtitleCatalog?
     public let isKnown: Bool
     public let languages: [SubtitleLanguage]
     public static let unknown = SubtitleAvailability(isKnown: false, languages: [])

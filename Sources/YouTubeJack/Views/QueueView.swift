@@ -152,6 +152,15 @@ private struct DownloadQueueRow: View {
             mediaHeader
             mediaDetails
 
+            if let destination = item.destinationDirectoryURL {
+                Label(destination.path, systemImage: "folder")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(destination.path)
+            }
+
             if item.subtitles.isEnabled, item.quality.isVideoQuality {
                 Label("\(item.subtitles.summary) · \(item.subtitles.delivery.title)", systemImage: "captions.bubble")
                     .font(.caption)
@@ -161,10 +170,10 @@ private struct DownloadQueueRow: View {
             }
 
             if showsProgress {
-                ProgressView(value: item.progress)
+                ProgressView(value: displayedProgress)
                     .tint(.accentColor)
                     .accessibilityLabel(L10n.string("Download progress"))
-                    .accessibilityValue(DisplayFormatters.percent(item.progress))
+                    .accessibilityValue(DisplayFormatters.percent(displayedProgress))
             }
 
             if item.status == .running {
@@ -260,7 +269,7 @@ private struct DownloadQueueRow: View {
 
     private var statusRow: some View {
         HStack(spacing: 8) {
-            Label(item.status.title, systemImage: iconName)
+            Label(phaseTitle, systemImage: iconName)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(iconColor)
                 .padding(.horizontal, 8)
@@ -269,7 +278,7 @@ private struct DownloadQueueRow: View {
                 .fixedSize()
 
             if showsProgress {
-                Text(DisplayFormatters.percent(item.progress))
+                Text(DisplayFormatters.percent(displayedProgress))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -280,19 +289,39 @@ private struct DownloadQueueRow: View {
         }
     }
 
+    private var sample: DownloadProgress? {
+        guard item.status == .running, model.transfer.id == item.id else { return nil }
+        return model.transfer.sample
+    }
+
+    private var displayedProgress: Double { sample?.fraction ?? item.progress }
+    private var speed: String { sample?.speed ?? item.speed }
+    private var eta: String { sample?.eta ?? item.eta }
+
+    private var phaseTitle: String {
+        switch sample?.phase {
+        case .video: return L10n.string("Downloading video")
+        case .audio: return L10n.string("Downloading audio")
+        case .merging: return L10n.string("Merging")
+        case .finishing: return L10n.string("Finishing")
+        case .subtitles: return L10n.string("Subtitles")
+        default: return item.status.title
+        }
+    }
+
     private var showsProgress: Bool {
-        item.status == .running || (item.status == .pending && item.progress > 0)
+        item.status == .running || (item.status == .pending && displayedProgress > 0)
     }
 
     @ViewBuilder
     private var transferDetails: some View {
-        if item.speed.isEmpty == false, item.speed != "Unknown", item.speed != "N/A" {
-            Text(item.speed)
+        if speed.isEmpty == false, speed != "Unknown", speed != "N/A" {
+            Text(speed)
                 .fixedSize(horizontal: true, vertical: false)
-                .accessibilityLabel(L10n.string("Download speed %@", defaultValue: "Download speed \(item.speed)"))
+                .accessibilityLabel(L10n.string("Download speed %@", defaultValue: "Download speed \(speed)"))
         }
-        if item.eta.isEmpty == false, item.eta != "Unknown", item.eta != "N/A" {
-            Label(L10n.string("Time remaining: %@", defaultValue: "Time remaining: \(item.eta)"), systemImage: "clock")
+        if eta.isEmpty == false, eta != "Unknown", eta != "N/A" {
+            Label(L10n.string("Time remaining: %@", defaultValue: "Time remaining: \(eta)"), systemImage: "clock")
                 .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -392,12 +421,12 @@ private struct DownloadQueueRow: View {
         }
         if let format = item.selectedMediaFormat {
             let resolution = format.height.map { "\($0)p" } ?? item.quality.title
-            return "\(resolution) · \(format.videoCodecTitle) · \(format.audioCodecTitle) · \(item.container.title)"
+            return "\(resolution) · \(format.videoCodecTitle) · \(format.audioCodecTitle) · \((item.actualContainer ?? item.container).title)"
         }
         if item.videoCodecPreference == .automatic {
-            return "\(item.quality.title) · \(item.container.title)"
+            return "\(item.quality.title) · \((item.actualContainer ?? item.container).title)"
         }
-        return "\(item.quality.title) · \(item.videoCodecPreference.title) · \(item.container.title)"
+        return "\(item.quality.title) · \(item.videoCodecPreference.title) · \((item.actualContainer ?? item.container).title)"
     }
 
     private var sizeLabel: String {

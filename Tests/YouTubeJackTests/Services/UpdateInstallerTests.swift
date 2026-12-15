@@ -15,6 +15,9 @@ struct UpdateInstallerTests {
         } catch let error as ProcessExecutionError {
             exitCode = error.exitCode
         }
+        #expect(!FileManager.default.fileExists(atPath: fixture.work.appendingPathComponent("YouTubeJack.dmg").path))
+        let failure = try? String(contentsOf: fixture.root.appendingPathComponent("failure.txt"))
+        #expect((failure == nil) == (mode == "valid"))
         let log = (try? String(contentsOf: fixture.work.appendingPathComponent("install.log"))) ?? "installer completed"
         #expect(exitCode == (mode == "valid" ? 0 : 1), "Installer log: \(log)")
         #expect(try String(contentsOf: fixture.target.appendingPathComponent("marker")) == (mode == "valid" ? "new" : "old"))
@@ -95,7 +98,7 @@ private struct InstallerFixture {
         try script.write(to: installer, atomically: true, encoding: .utf8)
         let artifact = work.appendingPathComponent("YouTubeJack.dmg")
         try Data("fixture signed image".utf8).write(to: artifact)
-        arguments = [installer.path, "2147483647", artifact.path, target.path, "dev.local.YouTubeJack", "1.1.0", "Audit App.app", "AuditUpdate", "66K3EFBVB6", try UpdateSecurity.sha256(of: artifact), work.path, work.appendingPathComponent(UpdateLaunchConfirmation.fileName).path, UUID().uuidString]
+        arguments = [installer.path, "2147483647", artifact.path, target.path, "dev.local.YouTubeJack", "1.1.0", "Audit App.app", "AuditUpdate", "66K3EFBVB6", try UpdateSecurity.sha256(of: artifact), work.path, work.appendingPathComponent(UpdateLaunchConfirmation.fileName).path, UUID().uuidString, root.appendingPathComponent("failure.txt").path]
         if mode == "noack" {
             let other = root.appendingPathComponent("other/AuditUpdate")
             try FileManager.default.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)

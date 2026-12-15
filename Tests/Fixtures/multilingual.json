@@ -1,0 +1,81 @@
+{
+  "formats": [
+    {
+      "ext": "mp4",
+      "format_id": "vid-mp4",
+      "url": "http://127.0.0.1/video.mp4",
+      "acodec": "none",
+      "vcodec": "avc1.4d401f",
+      "height": 480,
+      "width": 854
+    },
+    {
+      "ext": "m4a",
+      "format_id": "mp4-tr",
+      "url": "http://127.0.0.1/audio-tr.mp4",
+      "acodec": "mp4a.40.2",
+      "vcodec": "none",
+      "language": "tr",
+      "language_preference": 1
+    },
+    {
+      "ext": "m4a",
+      "format_id": "mp4-en",
+      "url": "http://127.0.0.1/audio-en.mp4",
+      "acodec": "mp4a.40.2",
+      "vcodec": "none",
+      "language": "en",
+      "language_preference": 1
+    },
+    {
+      "ext": "m4a",
+      "format_id": "mp4-fr",
+      "url": "http://127.0.0.1/audio-fr.mp4",
+      "acodec": "mp4a.40.2",
+      "vcodec": "none",
+      "language": "fr",
+      "language_preference": 10
+    },
+    {
+      "ext": "webm",
+      "format_id": "vid-webm",
+      "url": "http://127.0.0.1/video.webm",
+      "acodec": "none",
+      "vcodec": "vp9",
+      "height": 480,
+      "width": 854
+    },
+    {
+      "ext": "webm",
+      "format_id": "webm-tr",
+      "url": "http://127.0.0.1/audio-tr.webm",
+      "acodec": "opus",
+      "vcodec": "none",
+      "language": "tr",
+      "language_preference": 1
+    },
+    {
+      "ext": "webm",
+      "format_id": "webm-en",
+      "url": "http://127.0.0.1/audio-en.webm",
+      "acodec": "opus",
+      "vcodec": "none",
+      "language": "en",
+      "language_preference": 1
+    },
+    {
+      "ext": "webm",
+      "format_id": "webm-fr",
+      "url": "http://127.0.0.1/audio-fr.webm",
+      "acodec": "opus",
+      "vcodec": "none",
+      "language": "fr",
+      "language_preference": 10
+    }
+  ],
+  "id": "AAAAAAAAAAA",
+  "title": "Local",
+  "extractor": "youtube",
+  "extractor_key": "Youtube",
+  "webpage_url": "https://www.youtube.com/watch?v=AAAAAAAAAAA"
+}

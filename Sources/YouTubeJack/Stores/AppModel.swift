@@ -17,14 +17,15 @@ final class AppModel: ObservableObject {
     @Published var media: MediaInfo?
     @Published var playlistEntries: [PlaylistEntry] = [] {
         didSet {
+            cachedAvailability = nil
             if playlistEntries.filter(\.isSelected).map(\.url) != oldValue.filter(\.isSelected).map(\.url),
                media?.kind == .playlist {
                 startPlaylistFormatAnalysis()
             }
         }
     }
-    @Published private(set) var playlistMetadata: [String: MediaInfo] = [:]
-    @Published private(set) var failedPlaylistURLs: Set<String> = []
+    @Published private(set) var playlistMetadata: [String: MediaInfo] = [:] { didSet { cachedAvailability = nil } }
+    @Published private(set) var failedPlaylistURLs: Set<String> = [] { didSet { cachedAvailability = nil } }
     @Published var selectedQuality: QualityProfile
     @Published var selectedContainer: DownloadContainer
     @Published var selectedVideoCodec: VideoCodecPreference
@@ -36,7 +37,7 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    @Published var queue: [DownloadItem] = []
+    @Published var queue: [DownloadItem] = [] { didSet { cachedCandidates = nil } }
     @Published var isQueuePaused = true
     @Published var isQueueProcessing = false
     @Published var isAnalyzing = false
@@ -56,20 +57,21 @@ final class AppModel: ObservableObject {
     private let defaults: UserDefaults
     private let dependencyResolver: DependencyResolver
     private let metadataClient: MetadataClient
-    private let downloadService: DownloadService
+    let downloads: DownloadQueueSession
     private let ytdlpUpdateService: YTDLPUpdateService
     private let ytdlpUpdateTimerFactory: YTDLPUpdateTimerFactory
     private var ytdlpUpdateTimer: Timer?
     private var ytdlpVersionReadID = UUID()
-    private let artifactCleaner = DownloadArtifactCleaner()
+    private let playlistAnalyzer = PlaylistAnalyzer()
+    private var cachedAvailability: PlaylistAvailability? { didSet { cachedCandidates = nil } }
+    private var cachedCandidates: (PlaylistAvailability.Format, SubtitleOptions, [DownloadItem])?
+    private var pendingAnalysis: Task<Void, Never>?
     private var analyzeTask: Task<Void, Never>?
     private var formatTask: Task<Void, Never>?
-    private var queueTask: Task<Void, Never>?
-    private var downloadTask: Task<String?, any Error>?
-    private var pauseRequestedItemIDs = Set<UUID>()
     private var analysisID = UUID()
     private var lastAnalyzedURL = ""
-    private var cancelledItems = Set<UUID>()
+    let transfer = ActiveTransfer()
+    private(set) var isTerminating = false
     private var formatAnalysisID = UUID()
 
     init(dependencyResolver resolver: DependencyResolver = DependencyResolver(), defaults: UserDefaults = .standard,
@@ -78,9 +80,9 @@ final class AppModel: ObservableObject {
              AppModel.makeYTDLPUpdateTimer(interval: interval, action: action)
          }) {
         self.defaults = defaults
+        downloads = DownloadQueueSession(resolver: resolver, defaults: defaults)
         dependencyResolver = resolver
         self.metadataClient = metadataClient ?? MetadataClient(service: MetadataService(dependencyResolver: resolver))
-        downloadService = DownloadService(dependencyResolver: resolver)
         self.ytdlpUpdateService = ytdlpUpdateService ?? YTDLPUpdateService(dependencyResolver: resolver)
         self.ytdlpUpdateTimerFactory = ytdlpUpdateTimerFactory
         dependencyStatus = resolver.resolveStatus()
@@ -109,7 +111,7 @@ final class AppModel: ObservableObject {
             selectedContainer = .mp4
         }
         ensureDefaultDownloadDirectory()
-        Task { await refreshYTDLPVersion() }
+        queue = downloads.archive.restore()
     }
 
     var canAnalyze: Bool {
@@ -119,7 +121,7 @@ final class AppModel: ObservableObject {
     var isAnyDrawerPresented: Bool { isSettingsPanelPresented || isUpdatePanelPresented }
 
     var canAddToQueue: Bool {
-        guard isPreparingAppUpdate == false, isAnyDrawerPresented == false else { return false }
+        guard !isTerminating, isPreparingAppUpdate == false, isAnyDrawerPresented == false else { return false }
         guard media != nil, isAnalyzing == false, isAnalyzingFormats == false else { return false }
         if subtitleOptions.isEnabled, canIncludeSubtitles, selectedSubtitleLanguageCodes.isEmpty { return false }
         if media?.kind == .video, media?.formatAvailability.isKnown == false {
@@ -130,7 +132,7 @@ final class AppModel: ObservableObject {
             return false
         }
         if media?.kind == .playlist {
-            return playlistEntries.contains(where: \.isSelected)
+            return playlistQueueCount > 0
         }
         return true
     }
@@ -141,7 +143,7 @@ final class AppModel: ObservableObject {
     }
 
     private var hasUnfinishedDownloads: Bool {
-        isQueueProcessing || queueTask != nil || queue.contains { $0.status == .pending || $0.status == .running }
+        isQueueProcessing || downloads.isActive || queue.contains { $0.status == .pending || $0.status == .running }
     }
 
     var canInstallAppUpdate: Bool { isPreparingAppUpdate == false && hasUnfinishedDownloads == false }
@@ -182,12 +184,7 @@ final class AppModel: ObservableObject {
             if availability.failedCount > 0 {
                 return L10n.string("Could not check options for %lld videos. They will be checked again when downloaded.", defaultValue: "Could not check options for \(availability.failedCount) videos. They will be checked again when downloaded.")
             }
-            let matching = availability.selectedMedia.filter {
-                let formats = $0.formatAvailability
-                return selectedQuality.isAudioOnly
-                    ? formats.isResolutionAvailable(selectedQuality, audioLanguage: selectedAudioLanguage)
-                    : formats.isContainerAvailable(selectedContainer, for: selectedQuality, codec: selectedVideoCodec, audioLanguage: selectedAudioLanguage)
-            }.count
+            let matching = availability.matchingCount(selectedFormat)
             return L10n.string("The selected video and audio options are available for %lld/%lld videos.", defaultValue: "The selected video and audio options are available for \(matching)/\(availability.selectedEntries.count) videos.")
         }
         if isAnalyzingFormats {
@@ -223,7 +220,7 @@ final class AppModel: ObservableObject {
 
     func isQualityAvailable(_ profile: QualityProfile) -> Bool {
         if media?.kind == .playlist {
-            return playlistAvailability.supports { $0.isResolutionAvailable(profile, codec: selectedVideoCodec, audioLanguage: selectedAudioLanguage) }
+            return playlistAvailability.supports(.init(quality: profile, container: nil, codec: selectedVideoCodec, audio: selectedAudioLanguage))
         }
         return media?.formatAvailability.isResolutionAvailable(profile, codec: selectedVideoCodec, audioLanguage: selectedAudioLanguage) ?? true
     }
@@ -231,7 +228,7 @@ final class AppModel: ObservableObject {
     func isContainerAvailable(_ container: DownloadContainer, for profile: QualityProfile) -> Bool {
         guard selectedVideoCodec.allows(container) else { return false }
         if media?.kind == .playlist {
-            return playlistAvailability.supports { $0.isContainerAvailable(container, for: profile, codec: selectedVideoCodec, audioLanguage: selectedAudioLanguage) }
+            return playlistAvailability.supports(.init(quality: profile, container: container, codec: selectedVideoCodec, audio: selectedAudioLanguage))
         }
         return media?.formatAvailability.isContainerAvailable(container, for: profile, codec: selectedVideoCodec, audioLanguage: selectedAudioLanguage) ?? true
     }
@@ -239,23 +236,31 @@ final class AppModel: ObservableObject {
     func isVideoCodecAvailable(_ codec: VideoCodecPreference) -> Bool {
         guard selectedQuality.isVideoQuality else { return false }
         if media?.kind == .playlist {
-            return playlistAvailability.supports { $0.isResolutionAvailable(selectedQuality, codec: codec, audioLanguage: selectedAudioLanguage) }
+            return playlistAvailability.supports(.init(quality: selectedQuality, container: nil, codec: codec, audio: selectedAudioLanguage))
         }
         return media?.formatAvailability.isResolutionAvailable(selectedQuality, codec: codec, audioLanguage: selectedAudioLanguage) ?? true
     }
 
     func updateSelectedQuality(_ quality: QualityProfile) {
+        raisedFromQuality = nil
         selectedQuality = quality
         reconcileSelectionWithAvailability()
     }
 
     var audioLanguages: [AudioLanguage] {
-        if media?.kind == .playlist { return playlistAvailability.audioLanguages }
+        if media?.kind == .playlist { return isAnalyzingFormats ? [] : playlistAvailability.audioLanguages }
         return media?.formatAvailability.audioLanguages ?? []
     }
 
     var playlistAvailability: PlaylistAvailability {
-        PlaylistAvailability(entries: playlistEntries, metadataByURL: playlistMetadata, failedURLs: failedPlaylistURLs)
+        if let cachedAvailability { return cachedAvailability }
+        let snapshot = PlaylistAvailability(entries: playlistEntries, metadataByURL: playlistMetadata, failedURLs: failedPlaylistURLs)
+        cachedAvailability = snapshot
+        return snapshot
+    }
+
+    private var selectedFormat: PlaylistAvailability.Format {
+        .init(quality: selectedQuality, container: selectedContainer, codec: selectedVideoCodec, audio: selectedAudioLanguage)
     }
 
     var formatAnalysisTitle: String {
@@ -305,7 +310,7 @@ final class AppModel: ObservableObject {
     }
 
     var subtitleAvailability: SubtitleAvailability {
-        media?.kind == .playlist ? playlistAvailability.subtitleAvailability : media?.subtitleAvailability ?? .unknown
+        media?.kind == .playlist ? (isAnalyzingFormats ? .unknown : playlistAvailability.subtitleAvailability) : media?.subtitleAvailability ?? .unknown
     }
 
     var canIncludeSubtitles: Bool {
@@ -453,7 +458,7 @@ final class AppModel: ObservableObject {
         ytdlpInstalledVersion = installedVersion
 
         do {
-            let latestRelease = try await ytdlpUpdateService.latestRelease()
+            let latestRelease = try await ytdlpUpdateService.latestRelease(installedVersion: installedVersion)
             ytdlpLatestVersion = latestRelease.version
 
             guard reportsStatus else { return }
@@ -525,7 +530,11 @@ final class AppModel: ObservableObject {
         NSApp?.keyWindow?.makeFirstResponder(nil)
     }
 
+    private var didCheckClipboard = false
+
     func detectClipboardURL() {
+        guard !didCheckClipboard, inputURL.isEmpty else { return }
+        didCheckClipboard = true
         guard let value = NSPasteboard.general.string(forType: .string), parser.parse(value) != nil else {
             return
         }
@@ -547,7 +556,7 @@ final class AppModel: ObservableObject {
 
     func scheduleAnalyzeForCurrentURL() {
         guard !isAnalyzing else { return }
-        analyzeTask?.cancel()
+        pendingAnalysis?.cancel()
         let trimmedURL = inputURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard trimmedURL.isEmpty == false else {
@@ -563,14 +572,33 @@ final class AppModel: ObservableObject {
             return
         }
 
-        analyzeTask = Task { [weak self] in
+        pendingAnalysis = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 650_000_000)
             guard Task.isCancelled == false else { return }
+            self?.pendingAnalysis = nil
             await self?.analyzeCurrentURL()
         }
     }
 
     func analyzeCurrentURL() async {
+        pendingAnalysis?.cancel()
+        pendingAnalysis = nil
+        if let analyzeTask {
+            await analyzeTask.value
+            return
+        }
+        analysisID = UUID()
+        let requestID = analysisID
+        let task = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await performAnalysis(requestID)
+        }
+        analyzeTask = task
+        await task.value
+        if analysisID == requestID { analyzeTask = nil }
+    }
+
+    private func performAnalysis(_ requestID: UUID) async {
         let trimmedURL = inputURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsedURL = parser.parse(trimmedURL) else {
             clearLoadedMedia()
@@ -592,9 +620,6 @@ final class AppModel: ObservableObject {
             applySavedDownloadDefaults()
         }
 
-        analysisID = UUID()
-        let requestID = analysisID
-
         formatTask?.cancel()
         formatAnalysisID = UUID()
         isAnalyzing = true
@@ -604,7 +629,7 @@ final class AppModel: ObservableObject {
         playlistMetadata = [:]
         failedPlaylistURLs = []
         statusMessage = nil
-        refreshDependencies()
+        dependencyStatus = dependencyResolver.resolveStatus()
 
         do {
             let result = try await metadataClient.fetchPreview(parsedURL.normalizedURL)
@@ -654,44 +679,20 @@ final class AppModel: ObservableObject {
 
     private func startPlaylistFormatAnalysis() {
         guard media?.kind == .playlist, isAnalyzing == false else { return }
-        formatTask?.cancel()
-        formatAnalysisID = UUID()
-        let analysisID = formatAnalysisID
         var seen = Set<String>()
         let urls = playlistEntries.filter(\.isSelected).map(\.url).filter {
-            seen.insert($0).inserted && playlistMetadata[$0] == nil && failedPlaylistURLs.contains($0) == false
+            seen.insert($0).inserted && playlistMetadata[$0] == nil && !failedPlaylistURLs.contains($0)
         }
-        isAnalyzingFormats = urls.isEmpty == false
-        reconcileSelectionWithAvailability()
-        guard urls.isEmpty == false else { return }
-
-        let service = metadataClient
-        formatTask = Task { [weak self] in
-            await withTaskGroup(of: (String, MediaInfo?).self) { group in
-                var remaining = urls.makeIterator()
-                // Limit extraction processes so large playlists remain responsive.
-                for _ in 0..<3 {
-                    guard let url = remaining.next() else { break }
-                    group.addTask { (url, try? await service.fetch(url).media) }
-                }
-                for await (url, info) in group {
-                    guard let self, Task.isCancelled == false, self.formatAnalysisID == analysisID else {
-                        group.cancelAll()
-                        break
-                    }
-                    if let info, info.kind == .video, info.formatAvailability.isKnown {
-                        self.playlistMetadata[url] = info
-                    } else {
-                        self.failedPlaylistURLs.insert(url)
-                    }
-                    if let next = remaining.next() {
-                        group.addTask { (next, try? await service.fetch(next).media) }
-                    }
-                }
+        isAnalyzingFormats = !urls.isEmpty
+        playlistAnalyzer.select(urls, client: metadataClient) { [weak self] url, info in
+            if let info, info.kind == .video, info.formatAvailability.isKnown {
+                self?.playlistMetadata[url] = info
+            } else {
+                self?.failedPlaylistURLs.insert(url)
             }
-            guard let self, Task.isCancelled == false, self.formatAnalysisID == analysisID else { return }
-            self.isAnalyzingFormats = false
-            self.reconcileSelectionWithAvailability()
+        } finished: { [weak self] in
+            self?.isAnalyzingFormats = false
+            self?.reconcileSelectionWithAvailability()
         }
     }
 
@@ -703,6 +704,46 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var playlistQueueCount: Int {
+        guard let media, !isAnalyzingFormats else { return 0 }
+        return queueCandidates(for: media).count
+    }
+
+    private func queueCandidates(for media: MediaInfo) -> [DownloadItem] {
+        let subtitles = queuedSubtitleOptions
+        if media.kind == .playlist, let cachedCandidates,
+           cachedCandidates.0 == selectedFormat, cachedCandidates.1 == subtitles { return cachedCandidates.2 }
+        var existing = Set(queue.lazy.filter { $0.status != .cancelled }.map(DownloadRequest.init))
+        func candidate(url: String, title: String, info: MediaInfo?, image: URL?, index: Int?) -> DownloadItem? {
+            guard let parsed = parser.parse(url), !parsed.isPlaylist else { return nil }
+            let language = selectedAudioLanguage.resolved(in: info?.formatAvailability ?? .unknown)
+            var item = DownloadItem(
+                url: parsed.normalizedURL, title: title, quality: selectedQuality, container: selectedContainer,
+                videoCodecPreference: selectedVideoCodec, audioLanguage: language, subtitles: subtitles,
+                thumbnailURL: image, estimatedSizeBytes: index == nil ? estimatedSizeBytes(for: media) : nil,
+                playlistIndex: index
+            )
+            if item.subtitles.isEnabled { item.subtitleCatalog = info?.subtitleAvailability.catalog?.matching(item.subtitles) }
+            return existing.insert(DownloadRequest(item)).inserted ? item : nil
+        }
+        if media.kind == .playlist {
+            let items = playlistAvailability.selectedEntries.compactMap {
+                candidate(url: $0.url, title: $0.title, info: playlistMetadata[$0.url], image: $0.thumbnailURL, index: $0.index)
+            }
+            cachedCandidates = (selectedFormat, subtitles, items)
+            return items
+        }
+        return [candidate(url: media.webpageURL, title: media.title, info: media, image: media.thumbnailURL, index: nil)].compactMap { $0 }
+    }
+
+    func prepareForTermination() async {
+        isTerminating = true
+        invalidateAnalysis()
+        pauseQueue()
+        await downloads.waitUntilIdle()
+        saveQueue()
+    }
+
     func addSelectedToQueue() {
         guard let media else {
             statusMessage = AppError.noMediaLoaded.localizedDescription
@@ -710,378 +751,29 @@ final class AppModel: ObservableObject {
         }
         guard canAddToQueue else { return }
 
-        let subtitles = queuedSubtitleOptions
-        var queuedLanguages: [String: Set<AudioLanguageSelection>] = [:]
-        for item in queue where item.quality == selectedQuality && item.container == selectedContainer &&
-            item.videoCodecPreference == selectedVideoCodec && item.subtitles == subtitles &&
-            item.status != .failed && item.status != .cancelled {
-            queuedLanguages[item.url, default: []].insert(item.audioLanguage)
+        var newItems = queueCandidates(for: media)
+        let destination = currentDownloadDirectoryURL()
+        for index in newItems.indices {
+            newItems[index].destinationDirectoryURL = destination
         }
-        let newItems: [DownloadItem]
-        if media.kind == .playlist {
-            let selectedEntries = playlistEntries.filter(\.isSelected)
-            guard selectedEntries.isEmpty == false else {
-                statusMessage = AppError.noPlaylistSelection.localizedDescription
-                return
-            }
-            let validSelectedEntries = selectedEntries.compactMap { entry -> (entry: PlaylistEntry, normalizedURL: String, audioLanguage: AudioLanguageSelection)? in
-                guard let parsed = parser.parse(entry.url) else { return nil }
-                return (entry, parsed.normalizedURL, selectedAudioLanguage.resolved(in: playlistMetadata[entry.url]?.formatAvailability ?? .unknown))
-            }
-            guard validSelectedEntries.count == selectedEntries.count else {
-                statusMessage = L10n.string("The playlist contains an invalid YouTube link.")
-                return
-            }
-            newItems = validSelectedEntries
-                .filter { candidate in
-                    queuedLanguages[candidate.normalizedURL, default: []].insert(candidate.audioLanguage).inserted
-                }
-                .map { candidate in
-                    DownloadItem(
-                        url: candidate.normalizedURL,
-                        title: candidate.entry.title,
-                        quality: selectedQuality,
-                        container: selectedContainer,
-                        videoCodecPreference: selectedVideoCodec,
-                        audioLanguage: candidate.audioLanguage,
-                        subtitles: subtitles,
-                        thumbnailURL: candidate.entry.thumbnailURL,
-                        playlistIndex: candidate.entry.index
-                    )
-                }
-        } else {
-            guard let parsedMediaURL = parser.parse(media.webpageURL) else {
-                statusMessage = AppError.invalidYouTubeURL.localizedDescription
-                return
-            }
-            guard queuedLanguages[parsedMediaURL.normalizedURL]?.contains(queuedAudioLanguage) != true else {
-                statusMessage = L10n.string("This video is already queued with the same quality, format, audio, and subtitle options.")
-                return
-            }
-            newItems = [
-                DownloadItem(
-                    url: parsedMediaURL.normalizedURL,
-                    title: media.title,
-                    quality: selectedQuality,
-                    container: selectedContainer,
-                    videoCodecPreference: selectedVideoCodec,
-                    audioLanguage: queuedAudioLanguage,
-                    subtitles: subtitles,
-                    thumbnailURL: media.thumbnailURL,
-                    estimatedSizeBytes: estimatedSizeBytes(for: media)
-                )
-            ]
-        }
-
         guard newItems.isEmpty == false else {
             statusMessage = L10n.string("The selected videos are already queued.")
             return
         }
 
+        statusMessage = nil
         queue.append(contentsOf: newItems)
+        saveQueue()
         if isQueuePaused == false {
             startQueueIfNeeded()
         }
-    }
-
-    func toggleQueuePlayback() {
-        if isQueuePaused {
-            resumeQueue()
-        } else {
-            pauseQueue()
-        }
-    }
-
-    func resumeQueue() {
-        guard canToggleQueue, isPreparingAppUpdate == false else { return }
-        isQueuePaused = false
-        startQueueIfNeeded()
-    }
-
-    func pauseQueue() {
-        isQueuePaused = true
-        if let item = queue.first(where: { $0.status == .running }) {
-            pauseRequestedItemIDs.insert(item.id)
-            downloadTask?.cancel()
-            downloadService.cancelCurrentDownload()
-        }
-    }
-
-    func retry(_ item: DownloadItem) {
-        guard isPreparingAppUpdate == false else { return }
-        guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
-        queue[index].status = .pending
-        queue[index].progress = 0
-        queue[index].selectedMediaFormat = nil
-        queue[index].speed = ""
-        queue[index].eta = ""
-        queue[index].fileSizeBytes = nil
-        queue[index].errorMessage = nil
-        queue[index].subtitleMessage = nil
-        cancelledItems.remove(item.id)
-        if isQueuePaused == false {
-            startQueueIfNeeded()
-        }
-    }
-
-    func clearCompleted() {
-        queue.removeAll { $0.status == .completed }
-    }
-
-    func clearQueue() {
-        let removableItems = queue.filter { $0.status != .running }
-        let removableIDs = Set(removableItems.map(\.id))
-
-        removableItems
-            .filter { $0.status != .completed }
-            .forEach { cleanupFiles(for: $0) }
-
-        queue.removeAll { removableIDs.contains($0.id) }
-        cancelledItems.subtract(removableIDs)
-
-        if queue.isEmpty {
-            isQueuePaused = true
-        }
-    }
-
-    func removeFromQueue(_ item: DownloadItem) {
-        if item.status == .running {
-            downloadTask?.cancel()
-            downloadService.cancelCurrentDownload()
-        } else if item.status != .completed {
-            cleanupFiles(for: item)
-        }
-        queue.removeAll { $0.id == item.id }
-    }
-
-    func moveQueueItemUp(_ item: DownloadItem) {
-        guard
-            item.status != .running,
-            let index = queue.firstIndex(where: { $0.id == item.id }),
-            index > 0
-        else {
-            return
-        }
-        queue.swapAt(index, index - 1)
-    }
-
-    func moveQueueItemDown(_ item: DownloadItem) {
-        guard
-            item.status != .running,
-            let index = queue.firstIndex(where: { $0.id == item.id }),
-            index < queue.count - 1
-        else {
-            return
-        }
-        queue.swapAt(index, index + 1)
-    }
-
-    func canMoveUp(_ item: DownloadItem) -> Bool {
-        guard item.status != .running, let index = queue.firstIndex(where: { $0.id == item.id }) else {
-            return false
-        }
-        return index > 0
-    }
-
-	func canMoveDown(_ item: DownloadItem) -> Bool {
-	    guard item.status != .running, let index = queue.firstIndex(where: { $0.id == item.id }) else {
-	        return false
-	    }
-	    return index < queue.count - 1
-	}
-
-	func moveQueueItem(draggedID: UUID, before targetID: UUID) {
-	    guard
-	        draggedID != targetID,
-	        let sourceIndex = queue.firstIndex(where: { $0.id == draggedID }),
-	        let targetIndex = queue.firstIndex(where: { $0.id == targetID }),
-	        queue[sourceIndex].status != .running
-	    else {
-	        return
-	    }
-
-	    let movedItem = queue.remove(at: sourceIndex)
-	    let destinationIndex = sourceIndex < targetIndex ? targetIndex - 1 : targetIndex
-	    queue.insert(movedItem, at: max(0, destinationIndex))
-	}
-
-	func moveQueueItemToEnd(_ draggedID: UUID) {
-	    guard
-	        let sourceIndex = queue.firstIndex(where: { $0.id == draggedID }),
-	        queue[sourceIndex].status != .running,
-	        sourceIndex < queue.count - 1
-	    else {
-	        return
-	    }
-
-	    let movedItem = queue.remove(at: sourceIndex)
-	    queue.append(movedItem)
-	}
-
-    func revealInFinder(_ item: DownloadItem) {
-        guard let outputPath = item.outputPath else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: outputPath)])
-    }
-
-    private func startQueueIfNeeded() {
-        guard isQueuePaused == false, queueTask == nil, isPreparingAppUpdate == false else { return }
-        queueTask = Task { [weak self] in
-            await self?.runQueue()
-        }
-    }
-
-    private func runQueue() async {
-        isQueueProcessing = true
-        defer {
-            queueTask = nil
-            isQueueProcessing = false
-            if queue.contains(where: { $0.status == .pending }) == false {
-                isQueuePaused = true
-            }
-        }
-        while isQueuePaused == false, let index = queue.firstIndex(where: { $0.status == .pending }) {
-            queue[index].status = .running
-            queue[index].speed = ""
-            queue[index].eta = ""
-            queue[index].selectedMediaFormat = nil
-            queue[index].errorMessage = nil
-            queue[index].subtitleMessage = nil
-
-            let outputDirectoryURL = queue[index].destinationDirectoryURL ?? currentDownloadDirectoryURL()
-            queue[index].destinationDirectoryURL = outputDirectoryURL
-            queue[index].temporaryDirectoryPath = DownloadWorkspace(outputDirectory: outputDirectoryURL.path, itemID: queue[index].id).directory.path
-            let item = queue[index]
-            let isAccessingSecurityScopedResource = outputDirectoryURL.startAccessingSecurityScopedResource()
-            defer {
-                downloadTask = nil
-                pauseRequestedItemIDs.remove(item.id)
-                if queue.contains(where: { $0.id == item.id }) == false { cleanupFiles(for: item) }
-                if isAccessingSecurityScopedResource {
-                    outputDirectoryURL.stopAccessingSecurityScopedResource()
-                }
-            }
-            let outputDirectory = outputDirectoryURL.path
-
-            do {
-                let operation = Task { [self] in
-                    try await downloadService.download(
-                        item: item,
-                        outputDirectory: outputDirectory,
-                        onProgress: { [weak self] progress in
-                            Task { @MainActor in
-                                self?.apply(progress, to: item.id)
-                            }
-                        },
-                        onOutputPath: { [weak self] path in
-                            Task { @MainActor in
-                                self?.setOutputPath(path, for: item.id)
-                            }
-                        },
-                        onContainerChanged: { [weak self] container in
-                            Task { @MainActor in
-                                self?.setContainer(container, for: item.id)
-                            }
-                        },
-                        onSelectedMediaFormat: { [weak self] format in
-                            Task { @MainActor in
-                                self?.setSelectedMediaFormat(format, for: item.id)
-                            }
-                        },
-                        onSubtitleMessage: { [weak self] message in
-                            Task { @MainActor in
-                                self?.setSubtitleMessage(message, for: item.id)
-                            }
-                        },
-                        onArtifactPath: { [weak self] path in
-                            Task { @MainActor in
-                                self?.trackArtifact(path, for: item.id)
-                            }
-                        }
-                    )
-                }
-                downloadTask = operation
-                let outputPath = try await operation.value
-
-                if cancelledItems.contains(item.id) {
-                    mark(item.id, status: .cancelled)
-                } else {
-                    setOutputPath(outputPath, for: item.id)
-                    mark(item.id, status: .completed)
-                }
-            } catch {
-                if pauseRequestedItemIDs.remove(item.id) != nil {
-                    mark(item.id, status: .pending)
-                    clearTransientProgress(for: item.id)
-                    if isQueuePaused { break }
-                    continue
-                } else if cancelledItems.contains(item.id) {
-                    mark(item.id, status: .cancelled)
-                } else {
-                    mark(item.id, status: .failed, errorMessage: error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    private func apply(_ progress: DownloadProgress, to id: UUID) {
-        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        if let fraction = progress.fraction {
-            queue[index].progress = fraction
-        }
-        queue[index].speed = progress.speed
-        queue[index].eta = progress.eta
-    }
-
-    private func setOutputPath(_ path: String?, for id: UUID) {
-        guard let path, let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        queue[index].outputPath = path
-        if queue[index].outputPaths.contains(path) == false {
-            queue[index].outputPaths.append(path)
-        }
-    }
-
-	private func setContainer(_ container: DownloadContainer, for id: UUID) {
-	    guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-	    queue[index].container = container
-	}
-
-    private func setSelectedMediaFormat(_ format: SelectedMediaFormat?, for id: UUID) {
-        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        queue[index].selectedMediaFormat = format
-    }
-
-    private func setSubtitleMessage(_ message: String?, for id: UUID) {
-        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        queue[index].subtitleMessage = message
-    }
-
-    private func trackArtifact(_ path: String, for id: UUID) {
-        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        if queue[index].outputPaths.contains(path) == false { queue[index].outputPaths.append(path) }
-    }
-
-    private func mark(_ id: UUID, status: DownloadState, errorMessage: String? = nil) {
-        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        queue[index].status = status
-	    queue[index].errorMessage = errorMessage
-	    if status == .completed {
-	        queue[index].progress = 1
-	        queue[index].fileSizeBytes = fileSizeBytes(for: queue[index])
-	    }
-	}
-
-    private func clearTransientProgress(for id: UUID) {
-        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
-        queue[index].speed = ""
-        queue[index].eta = ""
-        queue[index].errorMessage = nil
     }
 
     private func currentDownloadDirectory() -> String {
         defaults.string(forKey: AppPreferenceKeys.downloadDirectory) ?? AppPreferenceDefaults.downloadDirectory
     }
 
-    private func currentDownloadDirectoryURL() -> URL {
+    func currentDownloadDirectoryURL() -> URL {
         if let bookmark = defaults.data(forKey: AppPreferenceKeys.downloadDirectoryBookmark) {
             var isStale = false
             if let url = try? URL(
@@ -1118,6 +810,28 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published private(set) var raisedFromQuality: QualityProfile?
+
+    private func selectNearestQuality() {
+        if let requested = raisedFromQuality {
+            if isQualityAvailable(requested) {
+                selectedQuality = requested
+                raisedFromQuality = nil
+                return
+            }
+            selectedQuality = requested
+            raisedFromQuality = nil
+        }
+        guard let height = selectedQuality.height, !isQualityAvailable(selectedQuality) else { return }
+        let options = QualityProfile.allCases.filter { $0.height != nil && isQualityAvailable($0) }
+        if let lower = options.first(where: { ($0.height ?? 0) <= height }) {
+            selectedQuality = lower
+        } else if let higher = options.last {
+            raisedFromQuality = selectedQuality
+            selectedQuality = higher
+        }
+    }
+
     private func reconcileSelectionWithAvailability() {
         guard let media else { return }
 
@@ -1131,10 +845,7 @@ final class AppModel: ObservableObject {
             if selectedQuality.isVideoQuality, isVideoCodecAvailable(selectedVideoCodec) == false {
                 selectedVideoCodec = .automatic
             }
-            if isQualityAvailable(selectedQuality) == false,
-               let quality = QualityProfile.allCases.first(where: { $0.isAudioOnly == selectedQuality.isAudioOnly && isQualityAvailable($0) }) {
-                selectedQuality = quality
-            }
+            selectNearestQuality()
             if selectedQuality.isVideoQuality, isContainerAvailable(selectedContainer, for: selectedQuality) == false,
                let container = DownloadContainer.allCases.first(where: { isContainerAvailable($0, for: selectedQuality) }) {
                 selectedContainer = container
@@ -1153,11 +864,7 @@ final class AppModel: ObservableObject {
             selectedVideoCodec = .automatic
         }
 
-        if media.formatAvailability.isResolutionAvailable(selectedQuality, codec: selectedVideoCodec, audioLanguage: selectedAudioLanguage) == false {
-            selectedQuality = QualityProfile.allCases.first {
-                $0.isAudioOnly == selectedQuality.isAudioOnly && media.formatAvailability.isResolutionAvailable($0, codec: selectedVideoCodec, audioLanguage: selectedAudioLanguage)
-            } ?? selectedQuality
-        }
+        selectNearestQuality()
 
         guard selectedQuality.isVideoQuality else { return }
 
@@ -1177,36 +884,12 @@ final class AppModel: ObservableObject {
         )
     }
 
-	private func fileSizeBytes(for item: DownloadItem) -> Int64? {
-	    let paths = [item.outputPath].compactMap { $0 } + item.outputPaths
-	    for path in paths {
-	        if let size = fileSizeBytes(at: path) {
-	            return size
-	        }
-	    }
-	    return nil
-	}
-
-	private func fileSizeBytes(at path: String) -> Int64? {
-	    guard
-	        let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-	        let size = attributes[.size] as? NSNumber
-	    else {
-	        return nil
-	    }
-	    return size.int64Value
-	}
-
-	private func cleanupFiles(for item: DownloadItem) {
-        guard let path = item.temporaryDirectoryPath else { return }
-        artifactCleaner.removeWorkspace(at: path, itemID: item.id)
-    }
-
     private func clearLoadedMedia() {
         invalidateAnalysis()
         formatTask?.cancel()
         formatAnalysisID = UUID()
         media = nil
+        raisedFromQuality = nil
         selectedAudioLanguage = .original
         playlistEntries = []
         playlistMetadata = [:]
@@ -1218,7 +901,10 @@ final class AppModel: ObservableObject {
 
     private func invalidateAnalysis() {
         analysisID = UUID()
+        pendingAnalysis?.cancel()
         analyzeTask?.cancel()
+        analyzeTask = nil
+        playlistAnalyzer.cancel()
         formatTask?.cancel()
         formatAnalysisID = UUID()
         isAnalyzing = false

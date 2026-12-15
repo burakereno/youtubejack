@@ -1,7 +1,8 @@
 import CryptoKit
 import Foundation
+import os
 
-public final class DownloadService {
+public final class DownloadService: Sendable {
     private let dependencyResolver: DependencyResolver
     private let processRunner: ProcessRunner
     private let control = DownloadCancellationControl()
@@ -21,37 +22,47 @@ public final class DownloadService {
     public func download(
         item: DownloadItem,
         outputDirectory: String,
-        onProgress: @escaping (DownloadProgress) -> Void,
-        onOutputPath: @escaping (String) -> Void,
-        onContainerChanged: @escaping (DownloadContainer) -> Void = { _ in },
-        onSelectedMediaFormat: @escaping (SelectedMediaFormat?) -> Void = { _ in },
-        onSubtitleMessage: @escaping (String?) -> Void = { _ in },
-        onArtifactPath: @escaping (String) -> Void = { _ in }
+        onProgress: @escaping @Sendable (DownloadProgress) -> Void,
+        onOutputPath: @escaping @Sendable (String) -> Void,
+        onContainerChanged: @escaping @Sendable (DownloadContainer) -> Void = { _ in },
+        onSelectedMediaFormat: @escaping @Sendable (SelectedMediaFormat?) -> Void = { _ in },
+        onSubtitleMessage: @escaping @Sendable (String?) -> Void = { _ in },
+        onArtifactPath: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> String? {
         try Task.checkCancellation()
         control.begin()
         let ytdlp = try dependencyResolver.requireYTDLP()
+        guard let ffmpeg = dependencyResolver.ffmpegPath() else {
+            throw AppError.missingDependency("ffmpeg")
+        }
         try ensureDirectoryExists(outputDirectory)
         let workspace = DownloadWorkspace(outputDirectory: outputDirectory, itemID: item.id)
         try workspace.prepare()
 
-        var lastOutputPath: String?
-        var firstForbiddenError: Error?
-        var unavailableAudioError: Error?
-
+        var skipChunkedRetry = false
+        var lastFailure: Error?
+        var attemptCount = 0
+        let progressState = OSAllocatedUnfairLock(initialState: TransferProgress())
+        func reportedError(_ error: Error) -> Error {
+            guard attemptCount > 1 else { return error }
+            return AppError.processFailed(L10n.string("Download failed after %lld attempts. %@", defaultValue: "Download failed after \(attemptCount) attempts. \(error.localizedDescription)"))
+        }
         for attempt in attempts(for: item) {
+            if skipChunkedRetry && attempt.usesChunking { continue }
+            skipChunkedRetry = false
+            attemptCount += 1
+            let finalPath = OSAllocatedUnfairLock(initialState: String?.none)
+            progressState.withLock { $0.beginAttempt() }
             try checkCancellation()
             let arguments = arguments(
                 for: item,
                 attempt: attempt,
+                ffmpeg: ffmpeg,
                 outputDirectory: outputDirectory
             )
 
             do {
                 onSelectedMediaFormat(nil)
-                if attempt.container != item.container {
-                    onContainerChanged(attempt.container)
-                }
 
                 _ = try await processRunner.run(
                     executablePath: ytdlp,
@@ -60,15 +71,17 @@ public final class DownloadService {
                         if let format = ProgressParser.selectedMediaFormat(line) {
                             onSelectedMediaFormat(format)
                         }
-                        if let progress = ProgressParser.parse(line) {
+                        if let progress = progressState.withLock({ $0.consume(line) }) {
                             onProgress(progress)
                         }
                         if let destination = ProgressParser.destinationPath(line) {
-                            lastOutputPath = destination
-                            onOutputPath(destination)
+                            if line.hasPrefix("download-output:") {
+                                finalPath.withLock { $0 = destination }
+                            } else {
+                                onArtifactPath(destination)
+                            }
                         }
                     },
-                    onStderrLine: { _ in },
                     onProcessStarted: { [weak self] process in
                         self?.control.setProcess(process)
                     },
@@ -78,80 +91,78 @@ public final class DownloadService {
                 )
                 control.setProcess(nil)
                 try checkCancellation()
+                let path = try verifiedOutput(finalPath.withLock { $0 }, directory: outputDirectory,
+                                              extension: item.quality.isAudioOnly ? "m4a" : attempt.container.rawValue)
+                onOutputPath(path)
+                onContainerChanged(attempt.container)
                 if item.quality.isVideoQuality, item.subtitles.isEnabled, item.subtitles.languageCodes.isEmpty == false {
-                    if let path = lastOutputPath {
-                        var actualItem = item
-                        actualItem.container = attempt.container
-                        do {
-                            let result = try await SubtitleService(dependencyResolver: dependencyResolver).download(
-                                item: actualItem, videoPath: path, onMessage: onSubtitleMessage,
-                                run: { executable, arguments in
-                                    try self.checkCancellation()
-                                    defer { self.control.setProcess(nil) }
-                                    let result = try await self.processRunner.run(
-                                        executablePath: executable, arguments: arguments,
-                                        onProcessStarted: { process in
-                                            self.control.setProcess(process)
-                                        },
-                                        timeout: 600, maxCollectedOutputBytes: arguments.contains("--dump-single-json") ? nil : 16_384
-                                    )
-                                    try self.checkCancellation()
-                                    return result
-                                }
-                            )
-                            result.outputPaths.forEach(onArtifactPath)
-                            onSubtitleMessage(result.message)
-                        } catch {
-                            try checkCancellation()
-                            onSubtitleMessage(L10n.string("Could not add subtitles; the video was downloaded. %@", defaultValue: "Could not add subtitles; the video was downloaded. \(error.localizedDescription)"))
-                        }
-                    } else {
-                        onSubtitleMessage(L10n.string("Could not add subtitles: the video file path was not found."))
+                    onProgress(DownloadProgress(fraction: 0.99, speed: "", eta: "", phase: .subtitles))
+                    var actualItem = item
+                    actualItem.actualContainer = attempt.container
+                    do {
+                        let result = try await SubtitleService(dependencyResolver: dependencyResolver).download(
+                            item: actualItem, videoPath: path, onMessage: onSubtitleMessage,
+                            run: { executable, arguments in
+                                try self.checkCancellation()
+                                defer { self.control.setProcess(nil) }
+                                let result = try await self.processRunner.run(
+                                    executablePath: executable, arguments: arguments,
+                                    onProcessStarted: { process in
+                                        self.control.setProcess(process)
+                                    },
+                                    timeout: 600, maxCollectedOutputBytes: arguments.contains("--dump-single-json") ? nil : 16_384
+                                )
+                                try self.checkCancellation()
+                                return result
+                            }
+                        )
+                        result.outputPaths.forEach(onArtifactPath)
+                        onSubtitleMessage(result.message)
+                    } catch {
+                        try checkCancellation()
+                        onSubtitleMessage(L10n.string("Could not add subtitles; the video was downloaded. %@", defaultValue: "Could not add subtitles; the video was downloaded. \(error.localizedDescription)"))
                     }
                 }
+                try checkCancellation()
+                _ = try verifiedOutput(path, directory: outputDirectory, extension: item.quality.isAudioOnly ? "m4a" : attempt.container.rawValue)
                 DownloadArtifactCleaner().removeWorkspace(at: workspace.directory.path, itemID: item.id)
-                return lastOutputPath
+                return path
             } catch {
                 control.setProcess(nil)
                 try checkCancellation()
 
-                if isForbidden(error) {
-                    firstForbiddenError = firstForbiddenError ?? error
-                    continue
-                }
-
-                if item.audioLanguage.languageCode != nil,
-                   error.localizedDescription.localizedCaseInsensitiveContains("requested format is not available") {
-                    unavailableAudioError = AppError.processFailed(
-                        L10n.string("%@ audio is unavailable at the selected quality and format. Choose another quality, format, or audio language.", defaultValue: "\(item.audioLanguage.title) audio is unavailable at the selected quality and format. Choose another quality, format, or audio language.")
-                    )
-                    continue
-                }
-
-                if item.videoCodecPreference != .automatic,
-                   error.localizedDescription.localizedCaseInsensitiveContains("requested format is not available") {
-                    throw AppError.processFailed(
-                        L10n.string("%@ is unavailable at the selected resolution and format.", defaultValue: "\(item.videoCodecPreference.title) is unavailable at the selected resolution and format.")
-                    )
-                }
-
-                if firstForbiddenError == nil {
-                    throw AppError.processFailed(error.localizedDescription)
+                guard let failure = error as? ProcessExecutionError else { throw error }
+                let message = failure.localizedDescription
+                if message.localizedCaseInsensitiveContains("requested format is not available") {
+                    // Chunk size cannot affect the set of formats offered by the extractor.
+                    skipChunkedRetry = true
+                    if !item.audioLanguage.isOriginal {
+                        lastFailure = AppError.processFailed(L10n.string("The selected format is unavailable with %@ audio.", defaultValue: "The selected format is unavailable with \(item.audioLanguage.title) audio."))
+                    } else {
+                        lastFailure = failure
+                    }
+                } else if isForbidden(failure) {
+                    lastFailure = failure
+                } else {
+                    // A local I/O error, for example, must supersede an earlier HTTP error.
+                    throw reportedError(failure)
                 }
             }
         }
+        throw reportedError(lastFailure ?? AppError.processFailed(L10n.string("Download failed.")))
+    }
 
-        if let firstForbiddenError {
-            throw AppError.processFailed(
-                L10n.string("YouTube rejected this media stream (403). Alternative formats were tried. Last error: %@", defaultValue: "YouTube rejected this media stream (403). Alternative formats were tried. Last error: \(firstForbiddenError.localizedDescription)")
-            )
-        }
-
-        if let unavailableAudioError { throw unavailableAudioError }
-
-        throw AppError.processFailed(
-            L10n.string("YouTube rejected this media stream (403). Alternative formats were tried. Update yt-dlp or choose another format.")
-        )
+    private func verifiedOutput(_ path: String?, directory: String, extension expectedExtension: String) throws -> String {
+        let failure = AppError.processFailed(L10n.string("The final media file is missing or empty. Partial files were kept for retry."))
+        guard let path, !path.isEmpty else { throw failure }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let destination = URL(fileURLWithPath: directory, isDirectory: true).standardizedFileURL
+        guard url.pathExtension.lowercased() == expectedExtension,
+              url.deletingLastPathComponent().resolvingSymlinksInPath().path == destination.resolvingSymlinksInPath().path,
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isReadableKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true, values.isReadable == true,
+              (values.fileSize ?? 0) > 0 else { throw failure }
+        return path
     }
 
     private func attempts(for item: DownloadItem) -> [DownloadAttempt] {
@@ -181,6 +192,7 @@ public final class DownloadService {
     private func arguments(
         for item: DownloadItem,
         attempt: DownloadAttempt,
+        ffmpeg: String,
         outputDirectory: String
     ) -> [String] {
         var arguments = [
@@ -199,7 +211,7 @@ public final class DownloadService {
             "--retry-sleep", "http:linear=1::1",
             "--retry-sleep", "fragment:linear=1::1",
             "--progress-template",
-            "download:download-progress:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
+            "download:download-progress:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s"
         ]
         arguments.append(contentsOf: dependencyResolver.javaScriptRuntimeArguments())
 
@@ -219,13 +231,12 @@ public final class DownloadService {
                 "-f", item.quality.formatSelector(container: attempt.container, codec: item.videoCodecPreference, audioLanguage: item.audioLanguage),
                 "--merge-output-format", attempt.container.rawValue,
                 "--remux-video", attempt.container.rawValue,
+                "--print", "before_dl:download-streams:%(requested_formats.1.acodec|NA)s|%(requested_formats.0.filesize,requested_formats.0.filesize_approx|NA)s|%(requested_formats.1.filesize,requested_formats.1.filesize_approx|NA)s",
                 "--print", "before_dl:download-codecs:%(height)s|%(vcodec)s|%(acodec)s|%(requested_formats.-1.language,language|NA)s"
             ])
         }
 
-        if let ffmpegPath = dependencyResolver.ffmpegPath() {
-            arguments.append(contentsOf: ["--ffmpeg-location", ffmpegPath])
-        }
+        arguments.append(contentsOf: ["--ffmpeg-location", ffmpeg])
 
         arguments.append(contentsOf: ["-o", Self.outputTemplate(for: item)])
         arguments.append(item.url)
@@ -234,7 +245,7 @@ public final class DownloadService {
 
     private func isForbidden(_ error: Error) -> Bool {
         let message = error.localizedDescription.lowercased()
-        return message.contains("403") || message.contains("forbidden")
+        return message.contains("http error 403") || message.contains("403 forbidden") || message.contains("403: forbidden")
     }
 
     private func checkCancellation() throws {

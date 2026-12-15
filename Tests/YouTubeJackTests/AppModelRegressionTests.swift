@@ -234,6 +234,7 @@ private struct RegressionFixture {
     func model() -> AppModel { AppModel(dependencyResolver: resolver, defaults: defaults) }
 
     func executable(_ script: String) throws {
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("ffmpeg"), withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
         let file = root.appendingPathComponent("yt-dlp")
         try script.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
@@ -283,6 +284,179 @@ private actor RetryingFormatSource {
     func fetch(_ url: String) throws -> MetadataResult {
         calls += 1
         if calls == 1 { throw AppError.metadataDecodeFailed }
+        return MetadataResult(media: media, entries: [])
+    }
+}
+
+extension AppModelRegressionTests {
+    @Test(arguments: ["", "echo '[download] Destination: intermediate.mp4'", "echo 'download-output:/missing.mp4'"])
+    func aZeroExitCodeNeedsAnActualFinalFile(output: String) async throws {
+        let fixture = try RegressionFixture()
+        defer { fixture.clean() }
+        try fixture.executable("#!/bin/sh\n\(output)\nexit 0\n")
+        let model = fixture.model()
+        model.media = fixture.media()
+        model.addSelectedToQueue()
+        model.resumeQueue()
+        try await waitUntil { model.isQueuePaused && !model.isQueueProcessing }
+        #expect(model.queue.first?.status == .failed)
+        #expect(model.queue.first?.outputPath == nil)
+        #expect(model.queue.first?.progress != 1)
+    }
+
+    @Test func diskErrorStopsRetriesAndRemainsVisibleAfterRestart() async throws {
+        let fixture = try RegressionFixture()
+        defer { fixture.clean() }
+        try fixture.executable("""
+        #!/bin/sh
+        log="$(dirname "$0")/calls"
+        if [ -e "$log" ]; then echo 'No space left on device' >&2
+        else echo 'HTTP Error 403: Forbidden' >&2; fi
+        echo attempt >> "$log"
+        exit 1
+        """)
+        let model = fixture.model()
+        model.media = fixture.media()
+        model.addSelectedToQueue()
+        let job = try #require(model.queue.first)
+        model.resumeQueue()
+        try await waitUntil { model.isQueuePaused && !model.isQueueProcessing }
+        let calls = try String(contentsOf: fixture.root.appendingPathComponent("calls"))
+        #expect(calls.split(separator: "\n").count == 2)
+        let restored = fixture.model()
+        let failed = try #require(restored.queue.first)
+        #expect(failed.id == job.id)
+        #expect(failed.status == .failed)
+        restored.media = fixture.media()
+        restored.addSelectedToQueue()
+        #expect(restored.queue.map(\.id) == [job.id])
+        #expect(failed.errorMessage?.contains("No space left") == true)
+        #expect(failed.errorMessage?.contains("403") == false)
+        #expect(restored.isQueuePaused)
+        restored.clearQueue()
+        #expect(fixture.model().queue.isEmpty)
+    }
+
+    @Test func retryKeepsMP4AndSkipsChunkingForMissingFormats() async throws {
+        let fixture = try RegressionFixture()
+        defer { fixture.clean() }
+        try fixture.executable("""
+        #!/bin/sh
+        while [ "$#" -gt 0 ]; do
+          if [ "$1" = "--merge-output-format" ]; then echo "$2" >> "$(dirname "$0")/calls"; fi
+          shift
+        done
+        echo 'Requested format is not available' >&2
+        exit 1
+        """)
+        let model = fixture.model()
+        model.media = fixture.media()
+        model.addSelectedToQueue()
+        for attempt in 0..<2 {
+            if attempt == 1 { model.retry(model.queue[0]) }
+            model.resumeQueue()
+            try await waitUntil { model.isQueuePaused && !model.isQueueProcessing }
+            #expect(model.queue.first?.container == .mp4)
+            #expect(model.queue.first?.actualContainer == nil)
+            #expect(model.queue.first?.status == .failed)
+        }
+        let calls = try String(contentsOf: fixture.root.appendingPathComponent("calls"))
+        #expect(calls.split(separator: "\n") == ["mp4", "webm", "mp4", "webm"])
+    }
+
+    @Test func restoredQueuePreservesWorkspacesAndOnlyRedirectsUnstartedJobs() async throws {
+        let fixture = try RegressionFixture()
+        defer { fixture.clean() }
+        try fixture.executable("#!/bin/sh\nexec /bin/sleep 10\n")
+        let model = fixture.model()
+        for id in ["AAAAAAAAAAA", "BBBBBBBBBBB"] {
+            model.media = fixture.media(id: id)
+            model.addSelectedToQueue()
+        }
+        let ids = model.queue.map(\.id)
+        let workspace = DownloadWorkspace(outputDirectory: fixture.root.path, itemID: ids[0])
+        model.resumeQueue()
+        try await waitUntil { FileManager.default.fileExists(atPath: workspace.directory.path) }
+        let part = workspace.directory.appendingPathComponent("video.part")
+        try Data("partial".utf8).write(to: part)
+        await model.prepareForTermination()
+        let newFolder = fixture.root.appendingPathComponent("new")
+        fixture.defaults.set(newFolder.path, forKey: AppPreferenceKeys.downloadDirectory)
+        let restored = fixture.model()
+        #expect(restored.isQueuePaused)
+        #expect(restored.queue.map(\.id) == ids)
+        #expect(restored.queue.allSatisfy { $0.status == .pending && $0.destinationDirectoryURL?.path == fixture.root.path })
+        restored.redirectUnstartedJobs(to: newFolder)
+        #expect(fixture.model().queue.compactMap { $0.destinationDirectoryURL?.path } == [fixture.root.path, newFolder.path])
+        #expect(try String(contentsOf: part) == "partial")
+        let orphan = DownloadWorkspace(outputDirectory: fixture.root.path, itemID: UUID())
+        try orphan.prepare()
+        let folders = try await DownloadArtifactCleaner().unusedWorkspaces(in: fixture.root, excluding: Set(ids))
+        #expect(folders.map { $0.directory.resolvingSymlinksInPath().path } == [orphan.directory.resolvingSymlinksInPath().path])
+        restored.clearQueue()
+        #expect(!FileManager.default.fileExists(atPath: part.path))
+    }
+
+    @Test func hiddenVideoAndCaptionSettingsDoNotDuplicateJobs() throws {
+        let fixture = try RegressionFixture()
+        defer { fixture.clean() }
+        let model = fixture.model()
+        model.media = fixture.media()
+        model.updateSelectedQuality(.audioM4A)
+        model.addSelectedToQueue()
+        model.updateSelectedQuality(.q720)
+        model.updateSelectedVideoCodec(.h264)
+        model.updateSelectedQuality(.audioM4A)
+        model.addSelectedToQueue()
+        #expect(model.queue.count == 1)
+        let first = DownloadItem(url: fixture.url, title: "A", quality: .q720, container: .mp4,
+                                 subtitles: SubtitleOptions(isEnabled: true, format: .srt))
+        let other = DownloadItem(url: "https://youtu.be/AAAAAAAAAAA?t=80", title: "B", quality: .q720, container: .mp4,
+                                 subtitles: SubtitleOptions(isEnabled: true, format: .vtt))
+        #expect(DownloadRequest(first) == DownloadRequest(other))
+    }
+
+    @Test func qualityUsesNearestLowerOptionAndWarnsBeforeGoingHigher() throws {
+        let fixture = try RegressionFixture()
+        defer { fixture.clean() }
+        let model = fixture.model()
+        let formats = [480, 2160].map { (height: Int) in MediaFormat(id: "\(height)", ext: "mp4", height: height, vcodec: "avc1", acodec: "mp4a") }
+        model.media = MediaInfo(id: "A", sourceURL: fixture.url, webpageURL: fixture.url, title: "Test", creator: "",
+                                duration: nil, thumbnailURL: nil, kind: .video, entryCount: 1,
+                                formatAvailability: MediaFormatAvailability(isKnown: true, formats: formats))
+        model.updateSelectedQuality(.q720)
+        #expect(model.selectedQuality == .q480)
+        model.media = fixture.media()
+        model.updateSelectedQuality(.q480)
+        #expect(model.selectedQuality == .q720)
+        #expect(model.raisedFromQuality == .q480)
+        model.updateSelectedQuality(.best)
+        #expect(model.selectedQuality == .best)
+        #expect(model.raisedFromQuality == nil)
+    }
+
+    @Test func enterSharesRunningPreviewAndCancelsDebounce() async throws {
+        let fixture = try RegressionFixture()
+        defer { fixture.clean() }
+        let requests = PreviewCounter(media: fixture.media())
+        let client = MetadataClient(fetchPreview: { _ in try await requests.fetch() }, fetch: { _ in try await requests.fetch() })
+        let model = AppModel(dependencyResolver: fixture.resolver, defaults: fixture.defaults, metadataClient: client)
+        model.inputURL = fixture.url
+        model.scheduleAnalyzeForCurrentURL()
+        async let first: Void = model.analyzeCurrentURL()
+        async let second: Void = model.analyzeCurrentURL()
+        _ = await (first, second)
+        #expect(await requests.count == 1)
+    }
+}
+
+private actor PreviewCounter {
+    private(set) var count = 0
+    let media: MediaInfo
+    init(media: MediaInfo) { self.media = media }
+    func fetch() async throws -> MetadataResult {
+        count += 1
+        try await Task.sleep(for: .milliseconds(750))
         return MetadataResult(media: media, entries: [])
     }
 }

@@ -3,6 +3,10 @@ name: Build & Release
 on:
   workflow_dispatch:
 
+concurrency:
+  group: youtubejack-release
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -122,6 +126,16 @@ jobs:
           BUNDLE_IDENTIFIER="$BUNDLE_IDENTIFIER" \
           CODESIGN_IDENTITY="${{ steps.signing.outputs.identity }}" \
           ./scripts/build-app.sh
+
+      - name: Record Bundled Tool Versions
+        run: |
+          bin=".build/YouTubeJack.app/Contents/Resources/bin"
+          {
+            echo "### Bundled tools"
+            echo "- yt-dlp $("$bin/yt-dlp" --version)"
+            echo "- $("$bin/ffmpeg" -version | sed -n '1p')"
+            echo "- Node.js $("$bin/node" --version)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Test App and Runtime Workflows
         timeout-minutes: 8
@@ -274,10 +288,32 @@ jobs:
           node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$MANIFEST_ASSET_NAME"
       - name: Create Tag
         run: |
+          tag="${{ steps.version.outputs.version }}"
+          refs=$(git ls-remote --refs origin "refs/tags/$tag" refs/heads/main)
+          if [[ "$(echo "$refs" | awk '$2=="refs/heads/main" {print $1}')" != "$GITHUB_SHA" ]]; then
+            echo "::error::main has changed since this build started"
+            exit 1
+          fi
+          if echo "$refs" | grep -Fq "refs/tags/$tag"; then
+            echo "::error::The release tag already exists"
+            exit 1
+          fi
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git tag "${{ steps.version.outputs.version }}"
           git push origin "${{ steps.version.outputs.version }}"
+
+      - name: Read Release Notes
+        id: notes
+        run: |
+          notes="docs/releases/${{ steps.version.outputs.version }}.md"
+          if [[ -f "$notes" ]]; then
+            {
+              echo 'changes<<END_RELEASE_NOTES'
+              cat "$notes"
+              echo 'END_RELEASE_NOTES'
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Create Release
         uses: softprops/action-gh-release@v3.0.4
@@ -288,6 +324,8 @@ jobs:
             YouTubeJack.dmg.update.json
           body: |
             ## YouTubeJack ${{ steps.version.outputs.version }}
+
+            ${{ steps.notes.outputs.changes }}
 
             ### Installation
             1. Download **YouTubeJack.dmg** below

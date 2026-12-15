@@ -172,6 +172,12 @@ struct UpdateCheckerTests {
         }
     }
 
+    @Test func upToDateVersionSkipsRedundantAssetRequests() async throws {
+        let transport = ReleaseTransportStub()
+        _ = try await UpdateChecker.fetchLatestReleaseInfo(currentVersion: "1.2.3", transport: transport.data)
+        #expect(transport.requests.compactMap { $0.url?.lastPathComponent } == ["latest"])
+    }
+
     @Test
     func releaseChecksValidateTheDMGAndManifestWithHEADRequests() async throws {
         let transport = ReleaseTransportStub()

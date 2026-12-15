@@ -5,7 +5,7 @@ struct PlaylistEntriesView: View {
     @EnvironmentObject private var model: AppModel
 
     private var selectedCount: Int {
-        model.playlistEntries.filter(\.isSelected).count
+        model.playlistAvailability.selectedEntries.count
     }
 
     var body: some View {
@@ -23,7 +23,10 @@ struct PlaylistEntriesView: View {
 
             Divider()
 
-            AddToQueueButton(title: L10n.string("Add %lld videos to queue", defaultValue: "Add \(selectedCount) videos to queue"))
+            let count = model.playlistQueueCount
+            AddToQueueButton(title: model.isAnalyzingFormats ? L10n.string("Analyzing formats…") :
+                L10n.string("Add %lld videos to queue", defaultValue: "Add \(count) videos to queue"))
+                .disabled(count == 0)
                 .padding(16)
                 .background(.bar)
         }

@@ -3,10 +3,12 @@ import Testing
 @testable import YouTubeJackCore
 
 struct AudioLanguageDownloadTests {
-    @Test(.serialized, .enabled(if: ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_INFO_JSON"] != nil), arguments: ["tr", "en", "original"], DownloadContainer.allCases)
-    func realYTDLPSelectsExactLanguageFromLiveMetadata(code: String, container: DownloadContainer) async throws {
+    @Test(.serialized, .enabled(if: ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_YTDLP"] != nil), arguments: ["tr", "en", "original"], DownloadContainer.allCases)
+    func realYTDLPSelectsExactLanguageFromMetadata(code: String, container: DownloadContainer) async throws {
         let ytdlp = try #require(ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_YTDLP"])
-        let metadata = try #require(ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_INFO_JSON"])
+        let metadata = ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_INFO_JSON"]
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().appendingPathComponent("Fixtures/multilingual.json").path
         let selection = code == "original" ? AudioLanguageSelection.original : AudioLanguageSelection(languageCode: code)
         let selector = QualityProfile.q480.formatSelector(container: container, audioLanguage: selection)
         let result = try await ProcessRunner().run(executablePath: ytdlp, arguments: [
@@ -27,13 +29,13 @@ struct AudioLanguageDownloadTests {
     @Test func forbiddenAndContainerRetriesKeepRequestedLanguage() async throws {
         let fixture = try AudioDownloadFixture(mode: "retry")
         defer { fixture.clean() }
-        var selected: SelectedMediaFormat?
+        let selected = TestOutput<SelectedMediaFormat?>(nil)
         let path = try await DownloadService(dependencyResolver: fixture.resolver).download(
             item: fixture.item, outputDirectory: fixture.root.path, onProgress: { _ in }, onOutputPath: { _ in },
-            onSelectedMediaFormat: { selected = $0 }
+            onSelectedMediaFormat: { selected.set($0) }
         )
         #expect(path == fixture.root.appendingPathComponent("dubbed.webm").path)
-        #expect(selected?.audioLanguageCode == "tr")
+        #expect(selected.value?.audioLanguageCode == "tr")
         let invocations = try String(contentsOf: fixture.root.appendingPathComponent("calls"))
         #expect(invocations.components(separatedBy: "---\n").filter { $0.isEmpty == false }.count == 3)
         for call in invocations.components(separatedBy: "---\n") where call.isEmpty == false {
@@ -77,6 +79,7 @@ private struct AudioDownloadFixture {
     init(mode: String) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("audio-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try installTestFFmpeg(in: root)
         let executable = root.appendingPathComponent("yt-dlp")
         let script = """
         #!/bin/sh
@@ -104,7 +107,10 @@ private struct AudioDownloadFixture {
           fi
         fi
         printf 'download-codecs:1080|vp9|opus|tr\\n'
-        printf 'download-output:%s/dubbed.webm\\n' "$root"
+        ext=webm
+        if [ '\(mode)' = success ]; then ext=mp4; fi
+        echo media > "$root/dubbed.$ext"
+        echo "download-output:$root/dubbed.$ext"
         """
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)

@@ -172,8 +172,24 @@ struct AppModelPlaylistTests {
         defer { fixture.cleanUp() }
         await fixture.model.analyzeCurrentURL()
         try await fixture.finishAnalysis()
+        #expect(fixture.model.playlistQueueCount == 2)
         fixture.model.addSelectedToQueue()
+        #expect(Set(fixture.model.playlistEntries.map(\.id)).count == 3)
+        #expect(fixture.model.playlistQueueCount == 0)
         #expect(fixture.model.queue.map(\.title) == ["AAAAAAAAAAA", "BBBBBBBBBBB"])
+    }
+
+    @Test func removingPendingVideoKeepsThreeActiveExtractions() async throws {
+        let ids = ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD"]
+        let fixture = try PlaylistFixture(videos: ids.map { video($0, height: 480) })
+        defer { fixture.cleanUp() }
+        await fixture.model.analyzeCurrentURL()
+        fixture.model.playlistEntries[3].isSelected = false
+        try await fixture.finishAnalysis()
+        let calls = try String(contentsOf: fixture.directory.appendingPathComponent("calls"))
+        #expect(calls.split(separator: "\n").map(String.init).sorted() == Array(ids.prefix(3)))
+        fixture.model.updateSelectedQuality(.q720)
+        #expect(fixture.model.selectedQuality == .q480)
     }
 
     @Test func equivalentURLEditKeepsPlaylistAnalysisRunning() async throws {
@@ -227,7 +243,7 @@ private struct PlaylistFixture {
                 try Data().write(to: directory.appendingPathComponent("failure-\(id)"))
             }
             let command = "if [ -f \"${0%/*}/failure-\(id)\" ]; then exit 1; fi; exec /bin/cat \"${0%/*}/\(id).json\""
-            cases += "*v=\(id)) /bin/sleep 0.05; \(command);;\n"
+            cases += "*v=\(id)) echo \(id) >> \"$(dirname \"$0\")/calls\"; /bin/sleep 0.05; \(command);;\n"
         }
         let executable = directory.appendingPathComponent("yt-dlp")
         try """
@@ -258,5 +274,61 @@ private struct PlaylistFixture {
         model.clearCurrentInput()
         defaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+extension AppModelPlaylistTests {
+    @Test func largePlaylistReusesSummariesUntilSelectionChanges() async throws {
+        let fixture = try PlaylistFixture(videos: [])
+        defer { fixture.cleanUp() }
+        let count = 1_000
+        let url = "https://www.youtube.com/playlist?list=PLtest"
+        let entries = (0..<count).map {
+            PlaylistEntry(id: String($0), url: "https://www.youtube.com/watch?v=\($0)", title: "Video", creator: "",
+                          duration: nil, thumbnailURL: nil, index: $0 + 1)
+        }
+        let playlist = MediaInfo(id: "PLtest", sourceURL: url, webpageURL: url, title: "Test", creator: "",
+                                 duration: nil, thumbnailURL: nil, kind: .playlist, entryCount: count)
+        let audio = ["en", "tr", "de", "fr", "es", "it", "ja", "pt"].map {
+            MediaFormat(id: $0, ext: "m4a", height: nil, vcodec: "none", acodec: "mp4a", language: $0)
+        }
+        let video = [360, 480, 720, 1080, 1440, 2160].map { (height: Int) in
+            MediaFormat(id: String(height), ext: "mp4", height: height, vcodec: "avc1", acodec: "none")
+        }
+        let formats = MediaFormatAvailability(isKnown: true, formats: video + audio, sourceLanguageCode: "en")
+        let languages = (0..<40).map { SubtitleLanguage(code: "lang\($0)", hasManual: true, hasAutomatic: false) }
+        let subtitles = SubtitleAvailability(isKnown: true, languages: languages)
+        let client = MetadataClient(fetchPreview: { _ in MetadataResult(media: playlist, entries: entries) }, fetch: { link in
+            let info = MediaInfo(id: link, sourceURL: link, webpageURL: link, title: "Video", creator: "",
+                                 duration: nil, thumbnailURL: nil, kind: .video, entryCount: 1,
+                                 formatAvailability: formats, subtitleAvailability: subtitles)
+            return MetadataResult(media: info, entries: [])
+        })
+        let model = AppModel(defaults: fixture.defaults, metadataClient: client)
+        model.inputURL = url
+        await model.analyzeCurrentURL()
+        let deadline = ContinuousClock.now + .seconds(15)
+        while model.isAnalyzingFormats && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let snapshot = model.playlistAvailability
+        try #require(snapshot.checkedCount == count)
+        func readOptions() -> Int {
+            model.audioLanguages.count + model.subtitleLanguages.count + model.formatSelectionDetail.count
+        }
+        let expected = readOptions()
+        #expect(model.audioLanguages.count == 7 && model.subtitleLanguages.count == 40)
+        var durations: [Duration] = []
+        for _ in 0..<5 {
+            let start = ContinuousClock.now
+            let result = readOptions()
+            durations.append(start.duration(to: .now))
+            #expect(result == expected)
+            #expect(model.playlistAvailability === snapshot)
+        }
+        print("Cached 1,000-video options, median of 5 reads: \(durations.sorted()[2])")
+        model.playlistEntries[0].isSelected = false
+        #expect(model.playlistAvailability !== snapshot)
+        #expect(model.playlistAvailability.checkedCount == count - 1)
     }
 }

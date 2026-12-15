@@ -54,18 +54,21 @@ public struct MediaFormat: Equatable, Sendable {
 public struct MediaFormatAvailability: Equatable, Sendable {
     public let isKnown: Bool
     public let formats: [MediaFormat]
-    private let sourceLanguageCode: String?
+    public let originalAudioLanguageCode: String?
+    public let audioLanguageSummary: [AudioLanguage]
 
     public init(isKnown: Bool, formats: [MediaFormat], sourceLanguageCode: String? = nil) {
         self.isKnown = isKnown
         self.formats = formats
-        self.sourceLanguageCode = sourceLanguageCode
+        let audio = formats.filter { $0.hasAudio && $0.language.map(AudioLanguageSelection.isValidCode) == true }
+        let original = Self.originalCode(audio, sourceLanguageCode: sourceLanguageCode)
+        originalAudioLanguageCode = original
+        audioLanguageSummary = Self.summarize(audio, originalCode: original)
     }
 
     public static let unknown = MediaFormatAvailability(isKnown: false, formats: [])
 
-    public var originalAudioLanguageCode: String? {
-        let audio = formats.filter { $0.hasAudio && $0.language.map(AudioLanguageSelection.isValidCode) == true }
+    private static func originalCode(_ audio: [MediaFormat], sourceLanguageCode: String?) -> String? {
         if let original = audio.first(where: { ($0.languagePreference ?? -1) >= 10 || $0.formatNote?.localizedCaseInsensitiveContains("original") == true })?.language {
             return original
         }
@@ -74,19 +77,22 @@ public struct MediaFormatAvailability: Equatable, Sendable {
         return codes.count == 1 ? codes.first : nil
     }
 
-    public var audioLanguages: [AudioLanguage] {
+    private static func summarize(_ audio: [MediaFormat], originalCode: String?) -> [AudioLanguage] {
         var groups: [String: [MediaFormat]] = [:]
-        for format in formats where format.hasAudio {
-            guard let code = format.language, AudioLanguageSelection.isValidCode(code) else { continue }
+        for format in audio {
+            guard let code = format.language else { continue }
             groups[code, default: []].append(format)
         }
-        let originalCode = originalAudioLanguageCode
         return groups.map { code, formats in
             AudioLanguage(code: code, isOriginal: code == originalCode, isAutomatic: formats.allSatisfy {
                 let note = $0.formatNote?.lowercased() ?? ""
                 return note.contains("auto-dubbed") || note.contains("auto dubbed") || note.contains("automatic dub")
             })
-        }.sorted {
+        }.sorted { $0.code < $1.code }
+    }
+
+    public var audioLanguages: [AudioLanguage] {
+        audioLanguageSummary.sorted {
             func priority(_ code: String) -> Int { code == "tr" ? 0 : code == "en" ? 1 : 2 }
             let left = priority($0.code), right = priority($1.code)
             return left == right ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : left < right

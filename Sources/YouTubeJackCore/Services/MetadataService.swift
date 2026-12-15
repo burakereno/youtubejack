@@ -30,6 +30,7 @@ public final class MetadataService: Sendable {
         do {
             return try await fetchOEmbedPreview(parsed: parsed)
         } catch {
+            try Task.checkCancellation()
             return try await fetch(url: rawURL)
         }
     }
@@ -62,10 +63,7 @@ public final class MetadataService: Sendable {
             arguments: arguments,
             maxCollectedOutputBytes: nil
         )
-        guard let data = result.stdout.data(using: .utf8) else {
-            throw AppError.metadataDecodeFailed
-        }
-
+        let data = result.stdoutData
         let decoded: YTDLPInfo
         do {
             decoded = try JSONDecoder().decode(YTDLPInfo.self, from: data)
@@ -78,9 +76,9 @@ public final class MetadataService: Sendable {
     private func map(_ info: YTDLPInfo, sourceURL: String, isPlaylist: Bool) -> MetadataResult {
         let entries = (info.entries ?? []).enumerated().compactMap { offset, entry -> PlaylistEntry? in
             guard let entryURL = resolvedEntryURL(entry) else { return nil }
-            let entryID = entry.id ?? "\(offset + 1)-\(entryURL)"
+            let entryID = entry.id ?? entryURL
             return PlaylistEntry(
-                id: entryID,
+                id: "\(info.id ?? sourceURL)-\(offset + 1)-\(entryID)",
                 url: entryURL,
                 title: entry.title ?? "Video \(offset + 1)",
                 creator: entry.uploader ?? entry.channel ?? "",
@@ -168,8 +166,8 @@ public final class MetadataService: Sendable {
 
     private func resolvedEntryURL(_ entry: YTDLPEntry) -> String? {
         for candidate in [entry.webpageURL, entry.url].compactMap({ $0 }) {
-            if let parsed = parser.parse(candidate) {
-                return parsed.normalizedURL
+            if let video = parser.parse(candidate)?.videoID {
+                return "https://www.youtube.com/watch?v=\(video)"
             }
         }
         if let id = entry.id, id.isEmpty == false {

@@ -3,6 +3,18 @@ import Testing
 @testable import YouTubeJackCore
 
 struct SubtitleServiceTests {
+    @Test(arguments: [false, true])
+    func reusesTracksAndRefreshesMissingCodesOnce(stale: Bool) async throws {
+        let fixture = try SubtitleFixture(available: ["en"])
+        defer { fixture.clean() }
+        let options = SubtitleOptions(isEnabled: true, languageCodes: ["en"], delivery: .separateFile)
+        let catalog = SubtitleCatalog(manual: [stale ? "en-oldtrackid" : "en"], automatic: [])
+        _ = try await fixture.download(options: options, catalog: catalog)
+        let log = try String(contentsOf: fixture.root.appendingPathComponent("calls"))
+        #expect(log.split(separator: "\n").count == (stale ? 4 : 2))
+        #expect(try fixture.outputNames == ["Video.en.srt", "Video.mp4"])
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_FFMPEG"] != nil), arguments: [DownloadContainer.mp4, .webm])
     func realFFmpegEmbedsReadableTracksWithoutSidecars(container: DownloadContainer) async throws {
         let ffmpeg = try #require(ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_FFMPEG"])
@@ -17,9 +29,9 @@ struct SubtitleServiceTests {
             "-c:a", container == .mp4 ? "aac" : "libopus",
             fixture.root.appendingPathComponent("source.\(container.rawValue)").path
         ])
-        var message: String?
-        _ = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en", "tr"]), message: { message = $0 })
-        #expect(message?.contains("Subtitles embedded") == true)
+        let message = TestOutput<String?>(nil)
+        _ = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en", "tr"]), message: { message.set($0) })
+        #expect(message.value?.contains("Subtitles embedded") == true)
         for (index, code) in ["en", "tr"].enumerated() {
             let caption = try await runner.run(executablePath: ffmpeg, arguments: [
                 "-nostdin", "-hide_banner", "-loglevel", "error", "-i", fixture.video.path,
@@ -35,11 +47,11 @@ struct SubtitleServiceTests {
         let fixture = try SubtitleFixture(container: container)
         defer { fixture.clean() }
         let options = SubtitleOptions(isEnabled: true, languageCodes: ["tr", "en"])
-        var message: String?
-        let path = try await fixture.download(options: options, message: { message = $0 })
+        let message = TestOutput<String?>(nil)
+        let path = try await fixture.download(options: options, message: { message.set($0) })
         #expect(path == fixture.video.path)
         #expect(try String(contentsOf: fixture.video) == "embedded")
-        #expect(message?.contains("Subtitles embedded") == true)
+        #expect(message.value?.contains("Subtitles embedded") == true)
         #expect(try fixture.outputNames == [fixture.video.lastPathComponent])
         let args = try String(contentsOf: fixture.root.appendingPathComponent("ffmpeg-arguments"))
         #expect(args.contains(container == .mp4 ? "mov_text" : "webvtt"))
@@ -51,27 +63,27 @@ struct SubtitleServiceTests {
     func separateFilesUseVideoBasenameAndReportMissingLanguage(format: SubtitleFormat) async throws {
         let fixture = try SubtitleFixture(available: ["en"])
         defer { fixture.clean() }
-        var message: String?
-        var artifacts: [String] = []
+        let message = TestOutput<String?>(nil)
+        let artifacts = TestOutput([String]())
         _ = try await fixture.download(
             options: SubtitleOptions(isEnabled: true, languageCodes: ["tr", "en"], delivery: .separateFile, format: format),
-            message: { message = $0 }, artifact: { artifacts.append($0) }
+            message: { message.set($0) }, artifact: { artifacts.append($0) }
         )
         #expect(try fixture.outputNames == ["Video.en.\(format.rawValue)", "Video.mp4"])
         #expect(try String(contentsOf: fixture.video) == "original")
-        #expect(message?.contains("Missing subtitles") == true)
-        #expect(artifacts == [fixture.output.appendingPathComponent("Video.en.\(format.rawValue)").path])
+        #expect(message.value?.contains("Missing subtitles") == true)
+        #expect(artifacts.value == [fixture.output.appendingPathComponent("Video.en.\(format.rawValue)").path])
     }
 
     @Test(arguments: ["missing", "requestFailure", "embeddingFailure"])
     func subtitleProblemsPreserveCompletedMedia(scenario: String) async throws {
         let fixture = try SubtitleFixture(available: scenario == "missing" ? [] : ["en"], scenario: scenario)
         defer { fixture.clean() }
-        var message: String?
-        let path = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en"]), message: { message = $0 })
+        let message = TestOutput<String?>(nil)
+        let path = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en"]), message: { message.set($0) })
         #expect(path == fixture.video.path)
         #expect(try String(contentsOf: fixture.video) == "original")
-        #expect(message?.isEmpty == false)
+        #expect(message.value?.isEmpty == false)
         #expect(try fixture.outputNames == ["Video.mp4"])
     }
 
@@ -80,10 +92,10 @@ struct SubtitleServiceTests {
         defer { fixture.clean() }
         let existing = fixture.output.appendingPathComponent("Video.en.srt")
         try "user captions".write(to: existing, atomically: true, encoding: .utf8)
-        var message: String?
-        _ = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en"], includesAutomatic: false, delivery: .separateFile), message: { message = $0 })
+        let message = TestOutput<String?>(nil)
+        _ = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en"], includesAutomatic: false, delivery: .separateFile), message: { message.set($0) })
         #expect(try String(contentsOf: existing) == "user captions")
-        #expect(message?.contains("were preserved") == true)
+        #expect(message.value?.contains("were preserved") == true)
         let args = try String(contentsOf: fixture.root.appendingPathComponent("subtitle-arguments"))
         #expect(args.contains("--no-write-auto-subs"))
         #expect(args.contains("--write-auto-subs\n") == false)
@@ -92,11 +104,11 @@ struct SubtitleServiceTests {
     @Test func oneFailedLanguageDoesNotDiscardOtherCompletedCaptions() async throws {
         let fixture = try SubtitleFixture(scenario: "partial")
         defer { fixture.clean() }
-        var message: String?
-        _ = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en", "tr"], delivery: .separateFile), message: { message = $0 })
+        let message = TestOutput<String?>(nil)
+        _ = try await fixture.download(options: SubtitleOptions(isEnabled: true, languageCodes: ["en", "tr"], delivery: .separateFile), message: { message.set($0) })
         #expect(try fixture.outputNames == ["Video.en.srt", "Video.mp4"])
-        #expect(message?.contains("Missing subtitles") == true)
-        #expect(message?.contains("could not be downloaded") == true)
+        #expect(message.value?.contains("Missing subtitles") == true)
+        #expect(message.value?.contains("could not be downloaded") == true)
     }
 
     @Test func pauseBeforeCaptionProcessStartsPropagatesCancellation() async throws {
@@ -168,6 +180,7 @@ private struct SubtitleFixture: Sendable {
         #!/bin/sh
         root="$(dirname "$0")"
         printf '%s\\n' "$@" > "$root/last-arguments"
+        echo call >> "$root/calls"
         subtitles=0
         metadata=0
         format=srt
@@ -214,10 +227,12 @@ private struct SubtitleFixture: Sendable {
         try Self.writeExecutable("ffmpeg", root: root, script: ffmpegScript)
     }
 
-    func download(options: SubtitleOptions, message: @escaping (String?) -> Void = { _ in }, artifact: @escaping (String) -> Void = { _ in }) async throws -> String? {
+    func download(options: SubtitleOptions, catalog: SubtitleCatalog? = nil, message: @escaping @Sendable (String?) -> Void = { _ in }, artifact: @escaping @Sendable (String) -> Void = { _ in }) async throws -> String? {
         let resolver = DependencyResolver(managedBinDirectory: root, bundledBinDirectory: nil, systemSearchPaths: [])
+        var item = DownloadItem(url: "https://www.youtube.com/watch?v=j8qdnqwjRJA", title: "Video", quality: .q1080, container: container, subtitles: options)
+        item.subtitleCatalog = catalog
         return try await DownloadService(dependencyResolver: resolver).download(
-            item: DownloadItem(url: "https://www.youtube.com/watch?v=j8qdnqwjRJA", title: "Video", quality: .q1080, container: container, subtitles: options),
+            item: item,
             outputDirectory: output.path, onProgress: { _ in }, onOutputPath: { _ in },
             onSubtitleMessage: message, onArtifactPath: artifact
         )

@@ -85,7 +85,7 @@ final class UpdateChecker: ObservableObject {
         isPreviewingUpdate: Bool = false,
         now: @escaping @MainActor () -> Date = { Date() },
         fetchReleaseInfo: @escaping @MainActor () async throws -> UpdateReleaseInfo = {
-            try await UpdateChecker.fetchLatestReleaseInfo()
+            try await UpdateChecker.fetchLatestReleaseInfo(currentVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
         },
         timerFactory: @escaping TimerFactory = { interval, action in
             UpdateChecker.makeAutomaticTimer(interval: interval, action: action)
@@ -286,6 +286,7 @@ final class UpdateChecker: ObservableObject {
     }
 
     static func fetchLatestReleaseInfo(
+        currentVersion: String? = nil,
         transport: ReleaseTransport = { try await URLSession.shared.data(for: $0) }
     ) async throws -> UpdateReleaseInfo {
         let latestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest")!
@@ -307,6 +308,7 @@ final class UpdateChecker: ObservableObject {
         }
 
         let releaseInfo = try releaseInfo(fromResolvedLatestURL: resolvedURL)
+        if let currentVersion, !compare(releaseInfo.version, isNewerThan: currentVersion) { return releaseInfo }
         try await validateDownloadURL(releaseInfo.downloadURL, assetName: assetName, transport: transport)
         try await validateDownloadURL(releaseInfo.manifestURL, assetName: manifestName, transport: transport)
         return releaseInfo

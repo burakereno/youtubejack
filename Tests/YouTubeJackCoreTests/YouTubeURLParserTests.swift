@@ -2,6 +2,17 @@ import XCTest
 @testable import YouTubeJackCore
 
 final class YouTubeURLParserTests: XCTestCase {
+    func testEmptyIDsAndEquivalentShareLinks() {
+        let parser = YouTubeURLParser()
+        for url in ["youtube.com/watch?v=", "youtube.com/playlist?list=", "youtube.com/watch?v=%20", "youtu.be/"] {
+            XCTAssertNil(parser.parse(url))
+        }
+        let canonical = "https://www.youtube.com/watch?v=abc123"
+        for url in ["youtu.be/abc123?t=42", "youtube.com/shorts/abc123", canonical + "&feature=share"] {
+            XCTAssertEqual(parser.parse(url)?.normalizedURL, canonical)
+        }
+    }
+
     func testParsesWatchURL() {
         let parsed = YouTubeURLParser().parse("https://www.youtube.com/watch?v=abc123")
         XCTAssertEqual(parsed?.videoID, "abc123")

@@ -34,6 +34,7 @@
 - **Dedicated playlist column** — playlists open a resizable middle column with clickable selection rows, a full-height list, pinned selection controls and a selected-video queue action; the window stays compact and single videos keep the two-column layout with the queue on the right
 - **Adaptive window height** — subtitle controls grow and shrink the window to fit the main content, keeping its width; scrolling remains available when the content exceeds the monitor's usable height
 - **Queue control** — start, pause, remove, retry, and drag-drop reorder downloads
+- **Resume after quitting** — unfinished jobs reopen paused. Press **Start** to continue with the saved folder and download options.
 - **File cleanup** — Clear Completed removes finished jobs from the queue. Removing a failed job also removes its partial download.
 - **Bundled runtime tools** — ships with yt-dlp, ffmpeg and Node.js, so users do not need Homebrew
 - **yt-dlp updates** — app-managed yt-dlp updates keep the downloader current
@@ -42,6 +43,10 @@
 - **Native macOS** — SwiftUI app, Developer ID release workflow, polished drag-to-Applications DMG
 
 Use the **ⓘ** button next to the settings button for app updates, yt-dlp updates, and tool status. Both open matching side drawers, with one drawer visible at a time. The settings drawer contains the app language, download defaults, clipboard behavior, and the download folder. App text changes immediately when you select a language; restart the app to refresh system menus. English is used on first launch regardless of the system language.
+
+Clipboard checks are off by default. To pick up a YouTube link when the app opens, turn on **Check clipboard at launch** in Settings.
+
+The folder you choose applies to new jobs. You can also apply it to queued jobs that have not started. In Settings, **Review unused download folders** lists partial downloads in the selected folder that no longer have a queue entry. You can move them to the Trash after reviewing the list.
 
 Enable **Include subtitles** below the quality controls to choose **Embed in video** (embedded tracks) or **Save separate file** (SRT/VTT) from the **Save as** menu next to **Languages**. Caption availability is checked per video, including playlist entries. Missing or failed captions are reported in the queue while the video remains downloaded. Subtitle preferences are saved with each queued item; audio-only downloads do not include subtitles.
 
@@ -95,7 +100,7 @@ For a local Developer ID signed DMG:
 ./scripts/build-signed-dmg.sh
 ```
 
-`scripts/build-app.sh` prepares bundled runtime tools before staging the `.app` bundle. At runtime YouTubeJack resolves tools in this order:
+`scripts/build-app.sh` prepares bundled runtime tools before staging the `.app` bundle. The script checks downloaded archives and cached binaries against the SHA-256 values in [prepare_runtime_tools.sh](script/prepare_runtime_tools.sh). At runtime YouTubeJack resolves tools in this order:
 
 1. `~/Library/Application Support/YouTubeJack/bin`
 2. `YouTubeJack.app/Contents/Resources/bin`

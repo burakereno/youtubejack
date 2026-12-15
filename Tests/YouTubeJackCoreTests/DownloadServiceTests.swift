@@ -7,12 +7,15 @@ final class DownloadServiceTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
 
+        try installTestFFmpeg(in: directory)
         try writeExecutable("yt-dlp", in: directory, script: """
         #!/bin/sh
         printf '%s\\n' "$@" > "$(dirname "$0")/arguments"
         printf 'download-codecs:1080|avc1.640028|mp4a.40.2\\n'
         printf '[download] Destination: /tmp/h264.mp4\\n'
-        printf 'download-output:/tmp/final-h264.mp4\\n'
+        file="$(dirname "$0")/output/final-h264.mp4"
+        echo media > "$file"
+        echo "download-output:$file"
         """)
 
         let resolver = DependencyResolver(
@@ -27,19 +30,19 @@ final class DownloadServiceTests: XCTestCase {
             container: .mp4,
             videoCodecPreference: .h264
         )
-        var selected: SelectedMediaFormat?
+        let selected = TestOutput<SelectedMediaFormat?>(nil)
         let path = try await DownloadService(dependencyResolver: resolver).download(
             item: item,
             outputDirectory: directory.appendingPathComponent("output").path,
             onProgress: { _ in },
             onOutputPath: { _ in },
-            onSelectedMediaFormat: { selected = $0 }
+            onSelectedMediaFormat: { selected.set($0) }
         )
 
-        XCTAssertEqual(path, "/tmp/final-h264.mp4")
-        XCTAssertEqual(selected?.height, 1080)
-        XCTAssertEqual(selected?.videoCodecTitle, "H.264")
-        XCTAssertEqual(selected?.audioCodecTitle, "AAC")
+        XCTAssertEqual(path, directory.appendingPathComponent("output/final-h264.mp4").path)
+        XCTAssertEqual(selected.value?.height, 1080)
+        XCTAssertEqual(selected.value?.videoCodecTitle, "H.264")
+        XCTAssertEqual(selected.value?.audioCodecTitle, "AAC")
         let arguments = try String(contentsOf: directory.appendingPathComponent("arguments"))
         XCTAssertTrue(arguments.contains(VideoCodecPreference.h264.formatFilter))
         XCTAssertTrue(arguments.contains("--no-simulate"))
@@ -51,6 +54,7 @@ final class DownloadServiceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         try writeExecutable("node", in: directory, script: "#!/bin/sh\nexit 0\n")
+        try installTestFFmpeg(in: directory)
         try writeExecutable("yt-dlp", in: directory, script: """
         #!/bin/sh
         runtime=0
@@ -70,7 +74,9 @@ final class DownloadServiceTests: XCTestCase {
           printf 'ERROR: unable to download video data: HTTP Error 403: Forbidden\\n' >&2
           exit 1
         fi
-        printf '[download] Destination: /tmp/recovered.mp4\\n'
+        file="$(dirname "$0")/output/recovered.mp4"
+        echo media > "$file"
+        echo "download-output:$file"
         """)
 
         let resolver = DependencyResolver(
@@ -91,7 +97,7 @@ final class DownloadServiceTests: XCTestCase {
             onOutputPath: { _ in }
         )
 
-        XCTAssertEqual(path, "/tmp/recovered.mp4")
+        XCTAssertEqual(path, directory.appendingPathComponent("output/recovered.mp4").path)
         XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("attempts")), "attempt\nattempt\n")
     }
 

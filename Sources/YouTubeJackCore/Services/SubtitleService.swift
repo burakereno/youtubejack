@@ -16,19 +16,24 @@ struct SubtitleService {
         run: (String, [String]) async throws -> ProcessResult
     ) async throws -> SubtitleResult {
         let options = item.subtitles
+        let container = item.actualContainer ?? item.container
         let videoURL = URL(fileURLWithPath: videoPath)
         let temporaryDirectory = videoURL.deletingLastPathComponent()
             .appendingPathComponent(".youtubejack-subtitles-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
 
-        onMessage(L10n.string("Checking subtitles…"))
-        var metadataArguments = ["--ignore-config", "--no-playlist", "--no-cache-dir", "--skip-download", "--dump-single-json", "--no-warnings", "--socket-timeout", "20", "--retries", "2"]
-        metadataArguments.append(contentsOf: dependencyResolver.javaScriptRuntimeArguments())
-        metadataArguments.append(item.url)
-        let metadata = try await run(dependencyResolver.requireYTDLP(), metadataArguments)
-        let info = try JSONDecoder().decode(YTDLPInfo.self, from: Data(metadata.stdout.utf8))
-        let tracks = info.selectedSubtitles(for: options)
+        let cached = item.subtitleCatalog?.matching(options)
+        var tracks = cached?.select(options) ?? []
+        if cached == nil {
+            onMessage(L10n.string("Checking subtitles…"))
+            var metadataArguments = ["--ignore-config", "--no-playlist", "--no-cache-dir", "--skip-download", "--dump-single-json", "--no-warnings", "--socket-timeout", "20", "--retries", "2"]
+            metadataArguments.append(contentsOf: dependencyResolver.javaScriptRuntimeArguments())
+            metadataArguments.append(item.url)
+            let metadata = try await run(dependencyResolver.requireYTDLP(), metadataArguments)
+            let info = try JSONDecoder().decode(YTDLPInfo.self, from: metadata.stdoutData)
+            tracks = info.selectedSubtitles(for: options)
+        }
         guard tracks.isEmpty == false else {
             return SubtitleResult(message: L10n.string("Missing subtitles: %@. The video was downloaded without subtitles.", defaultValue: "Missing subtitles: \(options.summary). The video was downloaded without subtitles."), outputPaths: [])
         }
@@ -36,7 +41,7 @@ struct SubtitleService {
         guard let ffmpeg = dependencyResolver.ffmpegPath() else {
             throw AppError.missingDependency("ffmpeg")
         }
-        let format = options.delivery == .embedded ? (item.container == .webm ? SubtitleFormat.vtt : .srt) : options.format
+        let format = options.delivery == .embedded ? (container == .webm ? SubtitleFormat.vtt : .srt) : options.format
         var arguments = [
             "--ignore-config", "--no-playlist", "--no-cache-dir", "--skip-download",
             "--no-simulate", "--write-subs",
@@ -66,6 +71,12 @@ struct SubtitleService {
             guard let url = files.first(where: { $0.lastPathComponent == name }) else { return nil }
             return (track.code, url, track.isAutomatic)
         }
+        if cached != nil, captions.count < tracks.count, downloadWarning == nil {
+            try Task.checkCancellation()
+            var refreshed = item
+            refreshed.subtitleCatalog = nil
+            return try await download(item: refreshed, videoPath: videoPath, onMessage: onMessage, run: run)
+        }
         let missing = options.languageCodes.filter { code in captions.contains(where: { $0.code == code }) == false }
         let missingMessage = missing.isEmpty ? nil : L10n.string("Missing subtitles: %@.", defaultValue: "Missing subtitles: \(missing.map { SubtitleLanguage.localizedName(for: $0) }.joined(separator: ", ")).")
         guard captions.isEmpty == false else {
@@ -87,12 +98,12 @@ struct SubtitleService {
             }
         } else {
             onMessage(L10n.string("Embedding subtitles…"))
-            let embeddedVideo = temporaryDirectory.appendingPathComponent("embedded.\(item.container.rawValue)")
+            let embeddedVideo = temporaryDirectory.appendingPathComponent("embedded.\(container.rawValue)")
             var ffmpegArguments = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", videoPath]
             for caption in captions { ffmpegArguments.append(contentsOf: ["-i", caption.url.path]) }
             ffmpegArguments.append(contentsOf: ["-map", "0:v?", "-map", "0:a?"])
             for index in captions.indices { ffmpegArguments.append(contentsOf: ["-map", "\(index + 1):0"]) }
-            ffmpegArguments.append(contentsOf: ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-c:s", item.container == .webm ? "webvtt" : "mov_text"])
+            ffmpegArguments.append(contentsOf: ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-c:s", container == .webm ? "webvtt" : "mov_text"])
             for (index, caption) in captions.enumerated() {
                 let language = SubtitleLanguage(code: caption.code, hasManual: false, hasAutomatic: false)
                 ffmpegArguments.append(contentsOf: [
@@ -101,7 +112,7 @@ struct SubtitleService {
                     "-disposition:s:\(index)", "0"
                 ])
             }
-            if item.container == .mp4 { ffmpegArguments.append(contentsOf: ["-movflags", "+faststart"]) }
+            if container == .mp4 { ffmpegArguments.append(contentsOf: ["-movflags", "+faststart"]) }
             ffmpegArguments.append(embeddedVideo.path)
             _ = try await run(ffmpeg, ffmpegArguments)
             // Replacement happens only after ffmpeg succeeds; the original survives errors/cancellation.

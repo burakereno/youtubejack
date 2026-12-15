@@ -4,15 +4,17 @@ public struct DownloadProgress: Equatable, Sendable {
     public let fraction: Double?
     public let speed: String
     public let eta: String
+    public let phase: TransferPhase
 
-    public init(fraction: Double?, speed: String, eta: String) {
+    public init(fraction: Double?, speed: String, eta: String, phase: TransferPhase = .transfer) {
         self.fraction = fraction
         self.speed = speed
         self.eta = eta
+        self.phase = phase
     }
 }
 
-public struct SelectedMediaFormat: Equatable, Sendable {
+public struct SelectedMediaFormat: Equatable, Codable, Sendable {
     public let height: Int?
     public let videoCodec: String
     public let audioCodec: String
@@ -86,5 +88,52 @@ public enum ProgressParser {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Double(cleaned) else { return nil }
         return max(0, min(1, value / 100))
+    }
+}
+
+public enum TransferPhase: String, Codable, Sendable {
+    case transfer, video, audio, merging, finishing, subtitles
+}
+
+struct TransferProgress {
+    private var videoWeight: Double?
+    private var lastFraction: Double = 0
+    private var lastPhase: TransferPhase?
+    private var lastPublication: ContinuousClock.Instant?
+
+    mutating func beginAttempt() {
+        videoWeight = nil
+        lastPhase = nil
+        lastPublication = nil
+    }
+
+    mutating func consume(_ line: String) -> DownloadProgress? {
+        let prefix = "download-streams:"
+        if line.hasPrefix(prefix) {
+            let parts = line.dropFirst(prefix.count).split(separator: "|")
+            guard parts.count == 3, parts[0] != "NA", parts[0] != "none" else { return nil }
+            if let video = Double(parts[1]), let audio = Double(parts[2]), video > 0, audio > 0 {
+                videoWeight = video / (video + audio)
+            } else {
+                // Without byte totals, give each of the two transfer stages equal weight.
+                videoWeight = 0.5
+            }
+            return nil
+        }
+        guard let sample = ProgressParser.parse(line) else { return nil }
+        let audio = line.hasSuffix("|none")
+        var phase: TransferPhase = .transfer
+        var fraction = sample.fraction
+        if let weight = videoWeight {
+            phase = audio ? .audio : .video
+            fraction = fraction.map { audio ? weight + (1 - weight) * $0 : weight * $0 }
+        }
+        if fraction == 1 { phase = videoWeight == nil ? .finishing : .merging }
+        lastFraction = max(lastFraction, min(0.99, fraction ?? lastFraction))
+        let now = ContinuousClock.now
+        if lastPhase == phase, let lastPublication, now - lastPublication < .milliseconds(120) { return nil }
+        lastPublication = now
+        lastPhase = phase
+        return DownloadProgress(fraction: lastFraction, speed: sample.speed, eta: sample.eta, phase: phase)
     }
 }

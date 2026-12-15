@@ -49,25 +49,19 @@ struct YTDLPInfo: Decodable {
     }
 
     var subtitleAvailability: SubtitleAvailability {
-        let manual = Set(validSubtitleCodes(subtitles).map(SubtitleLanguage.canonicalCode))
-        let automatic = Set(validSubtitleCodes(automaticCaptions).map(SubtitleLanguage.canonicalCode))
-        return SubtitleAvailability(isKnown: true, languages: manual.union(automatic).map {
-            SubtitleLanguage(code: $0, hasManual: manual.contains($0), hasAutomatic: automatic.contains($0))
+        let manual = validSubtitleCodes(subtitles)
+        let automatic = validSubtitleCodes(automaticCaptions)
+        let publisherCodes = Set(manual.map(SubtitleLanguage.canonicalCode))
+        let autoCodes = Set(automatic.map(SubtitleLanguage.canonicalCode))
+        var availability = SubtitleAvailability(isKnown: true, languages: publisherCodes.union(autoCodes).map {
+            SubtitleLanguage(code: $0, hasManual: publisherCodes.contains($0), hasAutomatic: autoCodes.contains($0))
         })
+        availability.catalog = SubtitleCatalog(manual: manual, automatic: automatic)
+        return availability
     }
 
     func selectedSubtitles(for options: SubtitleOptions) -> [(code: String, trackCode: String, isAutomatic: Bool)] {
-        let manual = validSubtitleCodes(subtitles)
-        let automatic = validSubtitleCodes(automaticCaptions)
-        return options.languageCodes.compactMap { code in
-            let publisher = manual.filter { SubtitleLanguage.canonicalCode(for: $0) == code }
-                .sorted { left, right in left == right ? false : left == code ? true : right == code ? false : left < right }.first
-            if let publisher { return (code, publisher, false) }
-            guard options.includesAutomatic else { return nil }
-            let generated = automatic.filter { SubtitleLanguage.canonicalCode(for: $0) == code }
-                .sorted { left, right in left.hasSuffix("-orig") != right.hasSuffix("-orig") ? left.hasSuffix("-orig") : left < right }.first
-            return generated.map { (code, $0, true) }
-        }
+        SubtitleCatalog(manual: validSubtitleCodes(subtitles), automatic: validSubtitleCodes(automaticCaptions)).select(options)
     }
 
     private func validSubtitleCodes(_ tracks: [String: [YTDLPSubtitle]]?) -> [String] {

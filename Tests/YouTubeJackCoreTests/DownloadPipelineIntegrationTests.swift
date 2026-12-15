@@ -4,7 +4,7 @@ import Testing
 @testable import YouTubeJackCore
 
 struct DownloadPipelineIntegrationTests {
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_YTDLP"] != nil && ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_FFMPEG"] != nil), .timeLimit(.minutes(1)))
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_YTDLP"] != nil && ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_FFMPEG"] != nil), .timeLimit(.minutes(3)))
     func realToolsKeepSameTitleVideosSeparateAndReportConvertedAudio() async throws {
         let fixture = try await LocalMediaFixture()
         do {
@@ -21,17 +21,30 @@ struct DownloadPipelineIntegrationTests {
         var published: [String] = []
         for id in ["AAAAAAAAAAA", "BBBBBBBBBBB"] {
             let item = DownloadItem(url: "https://www.youtube.com/watch?v=\(id)", title: "Aynı başlık", quality: .q720, container: .mp4)
-            var paths: [String] = []
-            let result = try #require(await service.download(item: item, outputDirectory: fixture.output.path, onProgress: { _ in }, onOutputPath: { paths.append($0) }))
+            let paths = TestOutput([String]())
+            let result = try #require(await service.download(item: item, outputDirectory: fixture.output.path, onProgress: { _ in }, onOutputPath: { _ in }, onArtifactPath: { paths.append($0) }))
             #expect(result.contains(id))
             #expect(URL(fileURLWithPath: result).deletingLastPathComponent().path == fixture.output.path)
             #expect(try Data(contentsOf: URL(fileURLWithPath: result)) == Data(contentsOf: fixture.root.appendingPathComponent("\(id).mp4")))
             let workspace = DownloadWorkspace(outputDirectory: fixture.output.path, itemID: item.id)
-            #expect(paths.contains(where: { $0.hasPrefix(workspace.directory.path + "/") }))
+            #expect(paths.value.contains(where: { $0.hasPrefix(workspace.directory.path + "/") }))
             #expect(FileManager.default.fileExists(atPath: workspace.directory.path) == false)
             published.append(result)
         }
         #expect(Set(published).count == 2)
+        let split = DownloadItem(url: "https://www.youtube.com/watch?v=DDDDDDDDDDD", title: "Split", quality: .q720, container: .mp4)
+        let samples = TestOutput([DownloadProgress]())
+        let merged = try #require(await service.download(item: split, outputDirectory: fixture.output.path,
+            onProgress: { samples.append($0) }, onOutputPath: { _ in }))
+        #expect(FileManager.default.fileExists(atPath: merged))
+        let phases = samples.value.map(\.phase)
+        let fractions = samples.value.compactMap(\.fraction)
+        #expect(phases.contains(.video))
+        #expect(phases.contains(.audio))
+        #expect(phases.last == .merging)
+        #expect(fractions == fractions.sorted())
+        #expect(fractions.allSatisfy { $0 < 1 })
+
         let audio = DownloadItem(url: "https://www.youtube.com/watch?v=CCCCCCCCCCC", title: "Audio", quality: .audioM4A, container: .mp4)
         let audioPath = try #require(await service.download(item: audio, outputDirectory: fixture.output.path, onProgress: { _ in }, onOutputPath: { _ in }))
         #expect(audioPath.hasSuffix(".m4a"))
@@ -39,7 +52,7 @@ struct DownloadPipelineIntegrationTests {
         let ffmpeg = try #require(ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_FFMPEG"])
         _ = try await ProcessRunner().run(executablePath: ffmpeg, arguments: ["-nostdin", "-v", "error", "-i", audioPath, "-f", "null", "-"])
         let names = try FileManager.default.contentsOfDirectory(atPath: fixture.output.path)
-        #expect(names.count == 3)
+        #expect(names.count == 4)
         #expect(names.contains(where: { $0.hasPrefix(".youtubejack-download-") }) == false)
     }
 }
@@ -69,6 +82,12 @@ private struct LocalMediaFixture {
         _ = try await runner.run(executablePath: ffmpeg, arguments: [
             "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.6", "-c:a", "libopus", root.appendingPathComponent("CCCCCCCCCCC.webm").path
         ])
+        for (stream, name) in [("-an", "DDDDDDDDDDD.mp4"), ("-vn", "audio.m4a")] {
+            _ = try await runner.run(executablePath: ffmpeg, arguments: [
+                "-nostdin", "-v", "error", "-i", root.appendingPathComponent("AAAAAAAAAAA.mp4").path,
+                stream, "-c", "copy", root.appendingPathComponent(name).path
+            ])
+        }
         let portFile = root.appendingPathComponent("port")
         server = Process()
         server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -88,12 +107,18 @@ private struct LocalMediaFixture {
         let deadline = ContinuousClock.now + .seconds(5)
         while FileManager.default.fileExists(atPath: portFile.path) == false, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         let port = try #require(UInt16(try String(contentsOf: portFile)), "The test server must publish a complete port number")
-        for id in ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"] {
+        for id in ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD"] {
             let audioOnly = id == "CCCCCCCCCCC"
             let ext = audioOnly ? "webm" : "mp4"
             var format: [String: Any] = ["format_id": "18", "url": "http://127.0.0.1:\(port)/\(id).\(ext)", "ext": ext, "vcodec": audioOnly ? "none" : "avc1", "acodec": audioOnly ? "opus" : "mp4a"]
             if audioOnly == false { format["height"] = 720 }
-            let info: [String: Any] = ["id": id, "title": "Aynı başlık", "extractor": "youtube", "extractor_key": "Youtube", "webpage_url": "https://www.youtube.com/watch?v=\(id)", "formats": [format]]
+            var formats = [format]
+            if id == "DDDDDDDDDDD" {
+                formats[0]["acodec"] = "none"
+                formats.append(["format_id": "140", "url": "http://127.0.0.1:\(port)/audio.m4a",
+                                "ext": "m4a", "vcodec": "none", "acodec": "mp4a"])
+            }
+            let info: [String: Any] = ["id": id, "title": "Aynı başlık", "extractor": "youtube", "extractor_key": "Youtube", "webpage_url": "https://www.youtube.com/watch?v=\(id)", "formats": formats]
             try JSONSerialization.data(withJSONObject: info).write(to: root.appendingPathComponent("\(id).json"))
         }
         let wrapper = """

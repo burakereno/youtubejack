@@ -27,10 +27,49 @@ public enum YTDLPUpdateError: LocalizedError, Sendable {
     }
 }
 
+private actor InstalledVersionCache {
+    struct Key: Equatable {
+        let path: String
+        let modified: Date
+        let size: Int
+        let inode: UInt64
+
+        init?(_ path: String) {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: path).resolvingSymlinksInPath().path),
+                  let modified = attributes[.modificationDate] as? Date,
+                  let size = attributes[.size] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+            self.path = path
+            self.modified = modified
+            self.size = size.intValue
+            self.inode = inode.uint64Value
+        }
+    }
+
+    private var read: (key: Key, task: Task<String?, Never>)?
+
+    func version(at path: String, runner: ProcessRunner) async -> String? {
+        guard let key = Key(path) else { read = nil; return nil }
+        if let read, read.key == key { return await read.task.value }
+        let task = Task<String?, Never> {
+            let result = try? await runner.run(executablePath: path, arguments: ["--version"], timeout: 30)
+            guard let version = result?.stdout.trimmingCharacters(in: .whitespacesAndNewlines), !version.isEmpty else { return nil }
+            return version
+        }
+        read = (key, task)
+        let value = await task.value
+        if value == nil, read?.task == task { read = nil }
+        return value
+    }
+
+    func invalidate() { read = nil }
+}
+
 public final class YTDLPUpdateService: Sendable {
     private let dependencyResolver: DependencyResolver
     private let processRunner: ProcessRunner
     private let session: URLSession
+    private let cache = InstalledVersionCache()
 
     public init(
         dependencyResolver: DependencyResolver = DependencyResolver(),
@@ -47,15 +86,10 @@ public final class YTDLPUpdateService: Sendable {
             return nil
         }
 
-        do {
-            let result = try await processRunner.run(executablePath: ytdlpPath, arguments: ["--version"])
-            return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch {
-            return nil
-        }
+        return await cache.version(at: ytdlpPath, runner: processRunner)
     }
 
-    public func latestRelease() async throws -> YTDLPReleaseInfo {
+    public func latestRelease(installedVersion: String? = nil) async throws -> YTDLPReleaseInfo {
         let tag = try await latestReleaseTag()
         let assetURL = releaseAssetURL(tag: tag, assetName: "yt-dlp_macos")
         let checksumURL = releaseAssetURL(tag: tag, assetName: "SHA2-256SUMS")
@@ -63,8 +97,10 @@ public final class YTDLPUpdateService: Sendable {
         guard isTrustedGitHubReleaseURL(assetURL), isTrustedGitHubReleaseURL(checksumURL) else {
             throw YTDLPUpdateError.untrustedReleaseURL
         }
-        try await validateReleaseAssetURL(assetURL, missingError: .releaseAssetMissing)
-        try await validateReleaseAssetURL(checksumURL, missingError: .checksumMissing)
+        if installedVersion.map({ tag.compare($0, options: .numeric) == .orderedDescending }) ?? true {
+            try await validateReleaseAssetURL(assetURL, missingError: .releaseAssetMissing)
+            try await validateReleaseAssetURL(checksumURL, missingError: .checksumMissing)
+        }
 
         return YTDLPReleaseInfo(
             version: tag,
@@ -96,6 +132,7 @@ public final class YTDLPUpdateService: Sendable {
             try FileManager.default.moveItem(at: temporaryDestination, to: destination)
         }
 
+        await cache.invalidate()
         return YTDLPInstallResult(version: release.version, path: destination.path)
     }
 

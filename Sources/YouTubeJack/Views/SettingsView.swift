@@ -42,7 +42,7 @@ private struct SettingsPanelContent: View {
 private struct GeneralSettingsPane: View {
     @EnvironmentObject private var model: AppModel
     @Bindable private var languageSettings = AppLanguageSettings.shared
-    @AppStorage(AppPreferenceKeys.autoDetectClipboard) private var autoDetectClipboard = true
+    @AppStorage(AppPreferenceKeys.autoDetectClipboard) private var autoDetectClipboard = false
     @AppStorage(AppPreferenceKeys.defaultQuality) private var defaultQuality = AppPreferenceDefaults.defaultQuality
     @AppStorage(AppPreferenceKeys.defaultContainer) private var defaultContainer = AppPreferenceDefaults.defaultContainer
     @AppStorage(AppPreferenceKeys.defaultVideoCodec) private var defaultVideoCodec = AppPreferenceDefaults.defaultVideoCodec
@@ -111,6 +111,9 @@ private struct GeneralSettingsPane: View {
             SettingsGroup(title: L10n.string("Download folder"), systemImage: "folder", contentWidth: contentWidth) {
                 DestinationPickerView()
                     .frame(width: contentWidth, alignment: .leading)
+                Button(L10n.string("Review unused download folders…")) {
+                    Task { await model.reviewUnusedWorkspaces() }
+                }
             }
         }
         .frame(width: contentWidth, alignment: .topLeading)

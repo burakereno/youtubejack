@@ -23,15 +23,17 @@ public enum DownloadState: String, Codable, Sendable {
     }
 }
 
-public struct DownloadItem: Identifiable, Equatable, Sendable {
+public struct DownloadItem: Identifiable, Equatable, Codable, Sendable {
     public let id: UUID
     public let url: String
     public let title: String
     public let quality: QualityProfile
-    public var container: DownloadContainer
+    public let container: DownloadContainer
+    public var actualContainer: DownloadContainer?
     public let videoCodecPreference: VideoCodecPreference
     public let audioLanguage: AudioLanguageSelection
     public let subtitles: SubtitleOptions
+    public var subtitleCatalog: SubtitleCatalog?
     public var subtitleMessage: String?
     public var selectedMediaFormat: SelectedMediaFormat?
     public let thumbnailURL: URL?
@@ -76,10 +78,10 @@ public struct DownloadItem: Identifiable, Equatable, Sendable {
         self.url = url
         self.title = title
         self.quality = quality
-        self.container = container
-        self.videoCodecPreference = videoCodecPreference
+        self.container = quality.isAudioOnly ? .mp4 : container
+        self.videoCodecPreference = quality.isAudioOnly ? .automatic : videoCodecPreference
         self.audioLanguage = audioLanguage
-        self.subtitles = subtitles
+        self.subtitles = quality.isAudioOnly ? SubtitleOptions() : subtitles.effective
         self.subtitleMessage = subtitleMessage
         self.selectedMediaFormat = selectedMediaFormat
         self.thumbnailURL = thumbnailURL

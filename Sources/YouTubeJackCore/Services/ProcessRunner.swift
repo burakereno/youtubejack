@@ -1,9 +1,11 @@
 import Darwin
+import os
 import Foundation
 
 public struct ProcessResult: Sendable {
     public let exitCode: Int32
-    public let stdout: String
+    public let stdoutData: Data
+    public var stdout: String { String(decoding: stdoutData, as: UTF8.self) }
     public let stderr: String
 }
 
@@ -38,8 +40,8 @@ public final class ProcessRunner: Sendable {
     public func run(
         executablePath: String,
         arguments: [String],
-        onStdoutLine: ((String) -> Void)? = nil,
-        onStderrLine: ((String) -> Void)? = nil,
+        onStdoutLine: (@Sendable (String) -> Void)? = nil,
+        onStderrLine: (@Sendable (String) -> Void)? = nil,
         onProcessStarted: ((Process) -> Void)? = nil,
         timeout: TimeInterval? = 120,
         maxCollectedOutputBytes: Int? = 1_048_576,
@@ -58,53 +60,60 @@ public final class ProcessRunner: Sendable {
         try process.run()
         onProcessStarted?(process)
 
-        async let stdout = readLines(
-            from: stdoutPipe.fileHandleForReading,
-            onLine: onStdoutLine,
-            maxCollectedOutputBytes: maxCollectedOutputBytes,
-            collectOutput: collectOutput
-        )
-        async let stderr = readLines(
-            from: stderrPipe.fileHandleForReading,
-            onLine: onStderrLine,
-            maxCollectedOutputBytes: maxCollectedOutputBytes,
-            collectOutput: true,
-            keepRecentOutput: true
-        )
-
-        let didFinish = await withTaskCancellationHandler {
-            await waitForTermination(process, timeout: timeout)
-        } onCancel: {
-            Self.stop(process)
+        let lifetime = ProcessLifetime(process: process)
+        let watchdog = timeout.map { _ in
+            DispatchWorkItem { [weak lifetime] in lifetime?.interrupt() }
         }
-
-        if !didFinish {
-            Self.stop(process)
-            _ = await waitForTermination(process, timeout: nil)
-            _ = await (stdout, stderr)
-            try Task.checkCancellation()
-            throw ProcessTimeoutError(executable: executablePath, timeout: timeout ?? 0)
+        if let watchdog, let timeout {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, timeout), execute: watchdog)
         }
+        defer { watchdog?.cancel() }
 
-        try Task.checkCancellation()
-
-        let stdoutValue = await stdout
-        let stderrValue = await stderr
-        let result = ProcessResult(
-            exitCode: process.terminationStatus,
-            stdout: stdoutValue,
-            stderr: collectOutput ? stderrValue : ""
-        )
-
-        guard process.terminationStatus == 0 else {
-            throw ProcessExecutionError(
-                executable: executablePath,
-                arguments: arguments,
-                exitCode: process.terminationStatus,
-                stderr: stderrValue
+        return try await withTaskCancellationHandler {
+            async let stdout = readLines(
+                from: stdoutPipe.fileHandleForReading, lifetime: lifetime,
+                onLine: onStdoutLine,
+                maxCollectedOutputBytes: maxCollectedOutputBytes,
+                collectOutput: collectOutput
             )
+            async let stderr = readLines(
+                from: stderrPipe.fileHandleForReading, lifetime: lifetime,
+                onLine: onStderrLine,
+                maxCollectedOutputBytes: min(maxCollectedOutputBytes ?? 16_384, 16_384),
+                collectOutput: true,
+                keepRecentOutput: true
+            )
+
+            await waitForTermination(process)
+            // A child can outlive its parent and keep stdout/stderr open.
+            let drainLimit = DispatchWorkItem { [weak lifetime] in lifetime?.interrupt() }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: drainLimit)
+            let stdoutValue = await stdout
+            let stderrValue = String(decoding: await stderr, as: UTF8.self)
+            drainLimit.cancel()
+            let interrupted = lifetime.finish()
+            try Task.checkCancellation()
+            if interrupted {
+                throw ProcessTimeoutError(executable: executablePath, timeout: timeout ?? 2)
+            }
+            let result = ProcessResult(
+                exitCode: process.terminationStatus,
+                stdoutData: stdoutValue,
+                stderr: collectOutput ? stderrValue : ""
+            )
+
+            guard process.terminationStatus == 0 else {
+                throw ProcessExecutionError(
+                    executable: executablePath,
+                    arguments: arguments,
+                    exitCode: process.terminationStatus,
+                    stderr: stderrValue
+                )
+            }
+            return result
+        } onCancel: {
+            lifetime.interrupt()
         }
-        return result
     }
 
     static func stop(_ process: Process) {
@@ -123,32 +132,28 @@ public final class ProcessRunner: Sendable {
         }
     }
 
-    private func waitForTermination(_ process: Process, timeout: TimeInterval?) async -> Bool {
-        await withCheckedContinuation { continuation in
-            let box = ProcessWaitContinuation(continuation)
-            process.terminationHandler = { _ in
-                box.resume(true)
+    private func waitForTermination(_ process: Process) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let pending = OSAllocatedUnfairLock(initialState: Optional(continuation))
+            let finish: @Sendable () -> Void = {
+                pending.withLock { slot in
+                    defer { slot = nil }
+                    return slot
+                }?.resume()
             }
-
-            if let timeout {
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, timeout)) { [weak box] in
-                    box?.resume(false)
-                }
-            }
-
-            if process.isRunning == false {
-                box.resume(true)
-            }
+            process.terminationHandler = { _ in finish() }
+            if !process.isRunning { finish() }
         }
     }
 
     private func readLines(
         from fileHandle: FileHandle,
-        onLine: ((String) -> Void)?,
+        lifetime: ProcessLifetime,
+        onLine: (@Sendable (String) -> Void)?,
         maxCollectedOutputBytes: Int?,
         collectOutput: Bool,
         keepRecentOutput: Bool = false
-    ) async -> String {
+    ) async -> Data {
         // Blocking pipe reads must not occupy Swift's cooperative executor.
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -156,7 +161,14 @@ public final class ProcessRunner: Sendable {
                 var buffer = Data()
                 let maxLineBufferBytes = 262_144
 
+                var descriptors = [
+                    pollfd(fd: fileHandle.fileDescriptor, events: Int16(POLLIN), revents: 0),
+                    pollfd(fd: lifetime.wakeReader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+                ]
                 while true {
+                    let ready = poll(&descriptors, 2, -1)
+                    if ready < 0 && errno == EINTR { continue }
+                    guard ready > 0, descriptors[1].revents == 0 else { break }
                     let data = fileHandle.availableData
                     if data.isEmpty {
                         break
@@ -200,26 +212,37 @@ public final class ProcessRunner: Sendable {
                 if buffer.isEmpty == false {
                     onLine?(String(decoding: buffer, as: UTF8.self).trimmingCharacters(in: .newlines))
                 }
-                continuation.resume(returning: String(decoding: collected, as: UTF8.self))
+                continuation.resume(returning: collected)
             }
         }
     }
 }
 
-private final class ProcessWaitContinuation: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Bool, Never>?
+/// Closing the wake pipe unblocks both readers even if another process inherited a writer.
+private final class ProcessLifetime: Sendable {
+    private enum State { case running, interrupted, finished }
+    private let state = OSAllocatedUnfairLock(initialState: State.running)
+    private let process: Process
+    private let wake = Pipe()
+    var wakeReader: FileHandle { wake.fileHandleForReading }
 
-    init(_ continuation: CheckedContinuation<Bool, Never>) {
-        self.continuation = continuation
+    init(process: Process) { self.process = process }
+
+    func interrupt() {
+        let shouldStop = state.withLock { state in
+            guard state == .running else { return false }
+            state = .interrupted
+            return true
+        }
+        guard shouldStop else { return }
+        try? wake.fileHandleForWriting.close()
+        ProcessRunner.stop(process)
     }
 
-    func resume(_ value: Bool) {
-        lock.lock()
-        let continuation = self.continuation
-        self.continuation = nil
-        lock.unlock()
-
-        continuation?.resume(returning: value)
+    func finish() -> Bool {
+        state.withLock { state in
+            defer { state = .finished }
+            return state == .interrupted
+        }
     }
 }

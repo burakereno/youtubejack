@@ -46,6 +46,11 @@ struct QualityPickerView: View {
                 .disabled(model.selectedQuality.isAudioOnly)
             }
 
+            if let requested = model.raisedFromQuality {
+                Text(L10n.string("%@ is unavailable. The lowest available resolution is %@.", defaultValue: "\(requested.title) is unavailable. The lowest available resolution is \(model.selectedQuality.title)."))
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             if let detail = selectionDetail {
                 Text(detail)
                     .font(.callout)

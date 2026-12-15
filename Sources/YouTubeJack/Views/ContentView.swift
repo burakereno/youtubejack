@@ -4,7 +4,7 @@ import YouTubeJackCore
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var updater = UpdateChecker.shared
-    @AppStorage(AppPreferenceKeys.autoDetectClipboard) private var autoDetectClipboard = true
+    @AppStorage(AppPreferenceKeys.autoDetectClipboard) private var autoDetectClipboard = false
     @State private var mainContentLayout = MainContentLayout()
     private let surfaceColor = Color(nsColor: .windowBackgroundColor)
 
@@ -61,7 +61,6 @@ struct ContentView: View {
         .animation(.smooth(duration: 0.32), value: model.isUpdatePanelPresented)
         .onAppear {
             _ = try? UpdateLaunchConfirmation.writeIfRequested(arguments: ProcessInfo.processInfo.arguments)
-            model.refreshDependencies()
             if autoDetectClipboard {
                 model.detectClipboardURL()
             }

@@ -10,14 +10,13 @@ struct UpdateDrawerOverlay: View {
             closeLabel: L10n.string("Close updates"),
             isPresented: $isPresented
         ) {
-            UpdateInfoView(isPresented: isPresented)
+            UpdateInfoView()
         }
     }
 }
 
 struct UpdateInfoView: View {
     @EnvironmentObject private var model: AppModel
-    let isPresented: Bool
 
     var body: some View {
         ScrollView {
@@ -56,19 +55,6 @@ struct UpdateInfoView: View {
             .padding(.bottom, 12)
         }
         .frame(width: 390, alignment: .topLeading)
-        .task(id: isPresented) {
-            guard isPresented else { return }
-            model.refreshDependencies()
-            let updater = UpdateChecker.shared
-            if updater.lastError == nil {
-                await updater.checkForUpdates(force: true)
-            }
-            // Keep a running update or its failure visible when opened from
-            // the toolbar. The manual check remains available in this panel.
-            if model.shouldShowYTDLPToolbarUpdate == false {
-                await model.checkYTDLPUpdate()
-            }
-        }
     }
 }
 

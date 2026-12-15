@@ -3,6 +3,31 @@ import Testing
 @testable import YouTubeJackCore
 
 struct DownloadSafetyTests {
+    @Test func missingFFmpegFailsBeforeStartingAnExtraction() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("yt-dlp"), withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
+        let resolver = DependencyResolver(managedBinDirectory: root, bundledBinDirectory: nil, systemSearchPaths: [])
+        let item = DownloadItem(url: "https://youtu.be/AAAAAAAAAAA", title: "Video", quality: .best, container: .mp4)
+        await #expect(throws: AppError.missingDependency("ffmpeg")) {
+            try await DownloadService(dependencyResolver: resolver).download(item: item, outputDirectory: root.path,
+                onProgress: { _ in }, onOutputPath: { _ in })
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["yt-dlp"])
+    }
+
+    @Test func splitProgressUsesByteWeightsAndLimitsUpdates() {
+        var progress = TransferProgress()
+        _ = progress.consume("download-streams:mp4a|900|100")
+        #expect(progress.consume("download-progress:100%|||avc1")?.fraction == 0.9)
+        #expect(progress.consume("download-progress:5%|||none")?.fraction == 0.905)
+        #expect(progress.consume("download-progress:6%|||none") == nil)
+        #expect(progress.consume("download-progress:100%|||none")?.fraction == 0.99)
+        progress.beginAttempt()
+        #expect(progress.consume("download-progress:2%|||avc1")?.fraction == 0.99)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_YTDLP"] != nil))
     func realYTDLPExpandsIdenticalTitlesToDifferentFilesWithoutNetworking() async throws {
         let executable = try #require(ProcessInfo.processInfo.environment["YOUTUBEJACK_TEST_YTDLP"])
@@ -32,6 +57,7 @@ struct DownloadSafetyTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try installTestFFmpeg(in: root)
         let executable = root.appendingPathComponent("yt-dlp")
         try """
         #!/bin/sh

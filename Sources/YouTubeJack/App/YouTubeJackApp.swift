@@ -7,7 +7,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        if let reason = UpdateSecurity.takeInstallationFailure() {
+            let alert = NSAlert()
+            alert.messageText = L10n.string("The update could not be installed.")
+            alert.informativeText = reason
+            alert.runModal()
+        }
         Task { await UpdateChecker.shared.start() }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, model.isQueueProcessing || model.canToggleQueue else { return .terminateNow }
+        Task { @MainActor in
+            await model.prepareForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

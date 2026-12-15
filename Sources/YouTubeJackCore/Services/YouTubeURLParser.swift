@@ -25,7 +25,7 @@ public struct YouTubeURLParser: Sendable {
         }
 
         guard
-            var components = URLComponents(string: urlString),
+            let components = URLComponents(string: urlString),
             let host = components.host?.lowercased()
         else {
             return nil
@@ -50,11 +50,24 @@ public struct YouTubeURLParser: Sendable {
         let pathSuggestsPlaylist = components.path == "/playlist"
         let isPlaylist = playlistID != nil || pathSuggestsPlaylist
 
-        guard videoID != nil || playlistID != nil else { return nil }
+        guard (isPlaylist ? playlistID : videoID) != nil else { return nil }
+        for identifier in [videoID, playlistID].compactMap({ $0 }) {
+            guard !identifier.isEmpty, identifier.allSatisfy({
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
+            }) else { return nil }
+        }
 
-        components.scheme = "https"
-        components.host = host
-        guard let normalizedURL = components.string else { return nil }
+        var canonical = URLComponents()
+        canonical.scheme = "https"
+        canonical.host = "www.youtube.com"
+        if let playlistID {
+            canonical.path = "/playlist"
+            canonical.queryItems = [URLQueryItem(name: "list", value: playlistID)]
+        } else if let videoID {
+            canonical.path = "/watch"
+            canonical.queryItems = [URLQueryItem(name: "v", value: videoID)]
+        }
+        guard let normalizedURL = canonical.string else { return nil }
 
         return ParsedYouTubeURL(
             original: rawValue,

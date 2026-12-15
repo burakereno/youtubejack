@@ -7,6 +7,20 @@ import YouTubeJackCore
 
 @MainActor
 struct YTDLPUpdateNotificationTests {
+    @Test func concurrentStartupReadsRunOnceAndCurrentVersionNeedsOneRequest() async throws {
+        let fixture = try YTDLPNotificationFixture()
+        defer { fixture.clean() }
+        fixture.source.version = "2026.08.19"
+        let model = fixture.model(timer: YTDLPNotificationTimer())
+        defer { model.stopYTDLPUpdateChecks() }
+        async let checking: Void = model.startYTDLPUpdateChecks()
+        async let refreshing: Void = model.refreshYTDLPVersion()
+        _ = await (checking, refreshing)
+        await model.refreshYTDLPVersion()
+        #expect(fixture.source.requestCount == 1)
+        #expect(try String(contentsOf: fixture.root.appendingPathComponent("reads")) == "x")
+    }
+
     @Test func startupAndTheTwoHourTimerDiscoverUpdatesWithoutOpeningInfo() async throws {
         let fixture = try YTDLPNotificationFixture()
         defer { fixture.clean() }
@@ -33,6 +47,7 @@ struct YTDLPUpdateNotificationTests {
 
         try fixture.writeInstalledVersion("2026.11.01")
         await timer.fire()
+        #expect(fixture.source.requestCount == 7)
         #expect(model.shouldShowYTDLPToolbarUpdate == false)
         #expect(model.canUpdateYTDLP == false)
 
@@ -128,7 +143,7 @@ private struct YTDLPNotificationFixture {
 
     func writeInstalledVersion(_ version: String) throws {
         let executable = root.appendingPathComponent("bin/yt-dlp")
-        try "#!/bin/sh\nprintf '%s\\n' '\(version)'\n".write(to: executable, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nprintf x >> \"$(dirname \"$0\")/../reads\"\nprintf '%s\\n' '\(version)'\n".write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
     }
 
