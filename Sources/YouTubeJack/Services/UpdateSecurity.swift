@@ -172,8 +172,13 @@ enum UpdateSecurity {
 
     restore_backup() {
         if [ -d "$BACKUP_APP" ]; then
-            /bin/rm -rf "$TARGET"
-            /bin/mv "$BACKUP_APP" "$TARGET" 2>/dev/null || true
+            [ ! -e "$BACKUP_APP.failed" ] && [ ! -L "$BACKUP_APP.failed" ] || return 1
+            if [ -e "$TARGET" ]; then
+                /bin/mv "$TARGET" "$BACKUP_APP.failed" || return 1
+            fi
+            [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ] || return 1
+            /bin/mv "$BACKUP_APP" "$TARGET" || return 1
+            /bin/rm -rf "$BACKUP_APP.failed"
         fi
     }
 
@@ -191,7 +196,7 @@ enum UpdateSecurity {
         fi
         cleanup_mount
         /bin/rm -rf "$STAGED_APP"
-        restore_backup
+        restore_backup || { echo "Recovery failed. Backup retained at $BACKUP_APP" >&2; exit 1; }
     }
 
     fail() {
@@ -240,7 +245,7 @@ enum UpdateSecurity {
         details=$(/usr/bin/codesign -dv --verbose=4 "$app" 2>&1) || fail "could not read app signature"
         team=$(printf '%s\n' "$details" | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/tail -1)
         [ "$team" = "$EXPECTED_TEAM_ID" ] || fail "app TeamIdentifier mismatch"
-        requirement="=identifier \"$EXPECTED_BUNDLE_ID\" and anchor apple generic and certificate leaf[subject.OU] = \"$EXPECTED_TEAM_ID\""
+        requirement="=identifier \"$EXPECTED_BUNDLE_ID\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$EXPECTED_TEAM_ID\""
         /usr/bin/codesign --verify --deep --strict -R "$requirement" "$app" || fail "designated requirement failed"
         /usr/sbin/spctl --assess --type execute --verbose=4 "$app" || fail "Gatekeeper rejected app"
     }
@@ -259,7 +264,7 @@ enum UpdateSecurity {
     ACTUAL_SHA256=$(/usr/bin/shasum -a 256 "$DMG" | /usr/bin/awk '{print $1}') || fail "could not hash DMG"
     [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ] || fail "DMG SHA-256 mismatch"
 
-    /usr/bin/codesign --verify --strict --verbose=2 "$DMG" || fail "strict DMG signature verification failed"
+    /usr/bin/codesign --verify --strict -R "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"66K3EFBVB6\"" --verbose=2 "$DMG" || fail "strict DMG signature verification failed"
     DMG_DETAILS=$(/usr/bin/codesign -dv --verbose=4 "$DMG" 2>&1) || fail "could not read DMG signature"
     DMG_TEAM=$(printf '%s\n' "$DMG_DETAILS" | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/tail -1)
     [ "$DMG_TEAM" = "$EXPECTED_TEAM_ID" ] || fail "DMG TeamIdentifier mismatch"
@@ -293,7 +298,7 @@ enum UpdateSecurity {
     done
     [ "$LAUNCHED" = "1" ] || fail "new app did not launch"
 
-    for _ in $(/usr/bin/seq 1 20); do
+    for _ in $(/usr/bin/seq 1 51); do
         /bin/kill -0 "$LAUNCHED_PID" 2>/dev/null || fail "new app exited during startup"
         [ "$(/bin/ps -p "$LAUNCHED_PID" -o comm= 2>/dev/null)" = "$TARGET/Contents/MacOS/$EXECUTABLE_NAME" ] || fail "new app process changed"
         /bin/sleep 0.1

@@ -5,7 +5,7 @@ import Testing
 @MainActor
 struct UpdateCheckerTests {
     @Test
-    func startupChecksImmediatelyAndTheTimerChecksAgainAfterTwoHours() async throws {
+    func timerSkipsRequestsWhileAValidatedUpdateIsReady() async throws {
         let fixture = try UpdateBundleFixture(production: true)
         let clock = UpdateTestClock()
         let source = ReleaseSourceStub(result: .success(try release()))
@@ -20,15 +20,16 @@ struct UpdateCheckerTests {
         #expect(checker.shouldShowToolbarUpdate)
         #expect(checker.isChecking == false)
 
+        let lastCheck = checker.lastCheckCompletedAt
         clock.date.addTimeInterval(7200)
         await scheduler.fire()
-        #expect(source.callCount == 2)
-        #expect(checker.lastCheckCompletedAt == clock.date)
+        #expect(source.callCount == 1)
+        #expect(checker.lastCheckCompletedAt == lastCheck)
 
         checker.stop()
         #expect(scheduler.timer?.isValid == false)
         await scheduler.fire()
-        #expect(source.callCount == 2)
+        #expect(source.callCount == 1)
     }
 
     @Test
@@ -179,11 +180,11 @@ struct UpdateCheckerTests {
     }
 
     @Test
-    func releaseChecksValidateTheDMGAndManifestWithHEADRequests() async throws {
+    func releaseChecksValidateTheDMGAndManifestBeforeOfferingUpdate() async throws {
         let transport = ReleaseTransportStub()
         let info = try await UpdateChecker.fetchLatestReleaseInfo(transport: transport.data)
         #expect(info.version == "1.2.3")
-        #expect(transport.requests.map(\.httpMethod) == ["HEAD", "HEAD", "HEAD"])
+        #expect(transport.requests.map(\.httpMethod) == ["HEAD", "HEAD", "GET"])
         #expect(transport.requests.compactMap { $0.url?.lastPathComponent } == ["latest", "YouTubeJack.dmg", "YouTubeJack.dmg.update.json"])
     }
 
@@ -290,6 +291,9 @@ private final class ReleaseTransportStub {
             : url
         let status = url.lastPathComponent == missingAsset ? 404 : 200
         let response = try #require(HTTPURLResponse(url: resolved, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil))
-        return (Data(), response)
+        let manifest = UpdateManifest(version: "1.2.3", asset: "YouTubeJack.dmg",
+                                      sha256: String(repeating: "a", count: 64),
+                                      bundleIdentifier: "dev.local.YouTubeJack", teamIdentifier: "66K3EFBVB6")
+        return (try JSONEncoder().encode(manifest), response)
     }
 }

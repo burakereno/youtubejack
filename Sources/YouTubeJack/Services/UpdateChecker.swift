@@ -40,6 +40,7 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var latestVersion: String?
     @Published private(set) var downloadURL: URL?
     private var manifestURL: URL?
+    private var checkedManifest: UpdateManifest?
     @Published private(set) var isChecking = false
     @Published private(set) var isDownloading = false
     @Published private(set) var isInstalling = false
@@ -139,7 +140,16 @@ final class UpdateChecker: ObservableObject {
         await checkForUpdates(force: force, reportsErrors: true)
     }
 
+    private let flight = UpdateFlight()
+
     private func checkForUpdates(force: Bool, reportsErrors: Bool) async {
+        if !reportsErrors && updateAvailable { return }
+        await flight.run(manual: reportsErrors) { [self] in
+            await performCheck(force: force, reportsErrors: reportsErrors)
+        }
+    }
+
+    private func performCheck(force: Bool, reportsErrors: Bool) async {
         guard !isChecking, !isDownloading, !isInstalling else { return }
 
         let checkStartedAt = now()
@@ -153,7 +163,7 @@ final class UpdateChecker: ObservableObject {
         lastCheckedAt = checkStartedAt
         isChecking = true
         logger.info("Update check started: \(reportsErrors ? "manual" : "automatic", privacy: .public).")
-        if reportsErrors {
+        if flight.report {
             installationError = nil
             checkError = nil
         }
@@ -163,10 +173,11 @@ final class UpdateChecker: ObservableObject {
             latestVersion = releaseInfo.version
             downloadURL = releaseInfo.downloadURL
             manifestURL = releaseInfo.manifestURL
+            checkedManifest = releaseInfo.manifest
             checkError = nil
             logger.info("Update check succeeded; current: \(self.currentVersion, privacy: .public), latest: \(releaseInfo.version, privacy: .public).")
         } catch {
-            if reportsErrors {
+            if flight.report {
                 checkError = error.localizedDescription
             }
             logger.notice("Update check failed: \(reportsErrors ? "manual" : "automatic", privacy: .public).")
@@ -206,6 +217,7 @@ final class UpdateChecker: ObservableObject {
             return nil
         }
 
+        guard !UpdateNetwork.throttled else { installationError = URLError(.resourceUnavailable).localizedDescription; return nil }
         isDownloading = true
         downloadProgress = 0
         installationError = nil
@@ -228,7 +240,9 @@ final class UpdateChecker: ObservableObject {
             do {
                 let destination = try await self.downloadArtifact(downloadURL, reportProgress)
                 artifact = destination
-                let manifest = try await self.fetchManifest(manifestURL)
+                let manifest: UpdateManifest
+                if let checkedManifest = self.checkedManifest { manifest = checkedManifest }
+                else { manifest = try await self.fetchManifest(manifestURL) }
                 let assetName = Self.assetName
                 let bundleIdentifier = Self.productionBundleIdentifier
                 try await Task.detached {
@@ -287,7 +301,7 @@ final class UpdateChecker: ObservableObject {
 
     static func fetchLatestReleaseInfo(
         currentVersion: String? = nil,
-        transport: ReleaseTransport = { try await URLSession.shared.data(for: $0) }
+        transport: ReleaseTransport = { try await UpdateNetwork.data($0) }
     ) async throws -> UpdateReleaseInfo {
         let latestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest")!
         var request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
@@ -300,53 +314,46 @@ final class UpdateChecker: ObservableObject {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw UpdateError.badResponse
         }
-        guard (200..<300).contains(httpResponse.statusCode) else {
+        guard httpResponse.statusCode == 200 else {
             throw UpdateError.badStatus(httpResponse.statusCode)
         }
         guard let resolvedURL = httpResponse.url else {
             throw UpdateError.missingVersion
         }
 
-        let releaseInfo = try releaseInfo(fromResolvedLatestURL: resolvedURL)
+        var releaseInfo = try releaseInfo(fromResolvedLatestURL: resolvedURL)
         if let currentVersion, !compare(releaseInfo.version, isNewerThan: currentVersion) { return releaseInfo }
         try await validateDownloadURL(releaseInfo.downloadURL, assetName: assetName, transport: transport)
-        try await validateDownloadURL(releaseInfo.manifestURL, assetName: manifestName, transport: transport)
+        let manifest = try await fetchManifest(at: releaseInfo.manifestURL, transport: transport)
+        guard manifest.version == releaseInfo.version, manifest.asset == assetName,
+              manifest.bundleIdentifier == productionBundleIdentifier,
+              manifest.teamIdentifier == UpdateSecurity.burakTeamIdentifier,
+              manifest.sha256.utf8.count == 64,
+              manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw UpdateError.invalidManifest }
+        releaseInfo.manifest = manifest
         return releaseInfo
     }
 
     static func releaseInfo(fromResolvedLatestURL url: URL) throws -> UpdateReleaseInfo {
-        let components = url.pathComponents
-        guard url.scheme == "https", url.host == "github.com",
-              components.count == 6,
-              components[1].lowercased() == owner,
-              components[2].lowercased() == repo,
-              components[3] == "releases", components[4] == "tag" else {
-            throw UpdateError.missingVersion
-        }
-        let tag = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard tag.range(of: "^v?[0-9]+\\.[0-9]+\\.[0-9]+$", options: .regularExpression) != nil else {
-            throw UpdateError.missingVersion
-        }
-
-        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-        guard !version.isEmpty else {
-            throw UpdateError.missingVersion
-        }
+        guard let tag = UpdateNetwork.tag(url) else { throw UpdateError.missingVersion }
+        let version = String(tag.dropFirst())
 
         let downloadURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(tag)/\(assetName)")!
         let manifestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(tag)/\(manifestName)")!
         return UpdateReleaseInfo(version: version, downloadURL: downloadURL, manifestURL: manifestURL)
     }
 
-    private static func fetchManifest(at url: URL) async throws -> UpdateManifest {
+    private static func fetchManifest(at url: URL, transport: ReleaseTransport = { try await UpdateNetwork.data($0) }) async throws -> UpdateManifest {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("YouTubeJack-UpdateChecker", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await transport(request)
+        if (response as? HTTPURLResponse)?.statusCode == 404 { throw UpdateError.missingAsset(manifestName) }
         guard let httpResponse = response as? HTTPURLResponse,
-              (200..<300).contains(httpResponse.statusCode)
+              httpResponse.statusCode == 200
         else {
             throw UpdateError.badResponse
         }
@@ -370,7 +377,7 @@ final class UpdateChecker: ObservableObject {
         if httpResponse.statusCode == 404 {
             throw UpdateError.missingAsset(assetName)
         }
-        guard (200..<300).contains(httpResponse.statusCode) else {
+        guard httpResponse.statusCode == 200 else {
             throw UpdateError.badStatus(httpResponse.statusCode)
         }
     }
@@ -409,6 +416,7 @@ struct UpdateReleaseInfo: Equatable {
     let version: String
     let downloadURL: URL
     let manifestURL: URL
+    var manifest: UpdateManifest? = nil
 }
 
 enum UpdateInstallationError: LocalizedError {

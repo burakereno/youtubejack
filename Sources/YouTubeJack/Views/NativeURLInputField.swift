@@ -32,7 +32,8 @@ struct NativeURLInputField: NSViewRepresentable {
         if #available(macOS 26.0, *) {
             // Xcode 26's AppKit headers don't expose NSTextField.borderShape.
             #if compiler(>=6.4)
-            field.borderShape = .capsule
+            if #available(macOS 26.1, *) { field.borderShape = .capsule }
+            else { field.bezelStyle = .roundedBezel }
             #else
             field.bezelStyle = .roundedBezel
             #endif

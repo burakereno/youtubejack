@@ -5,8 +5,9 @@ enum UpdateArtifactDownloader {
         let transfer = UpdateTransfer()
         let artifact: URL = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = URLSession.shared.downloadTask(with: url) { temporaryURL, response, error in
+                let task = UpdateNetwork.session.downloadTask(with: url) { temporaryURL, response, error in
                     // URLSession owns temporaryURL only until this callback returns.
+                    UpdateNetwork.observe(response)
                     let result = Result {
                         if let error { throw error }
                         guard let temporaryURL else { throw UpdateError.badResponse }
